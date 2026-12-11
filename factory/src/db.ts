@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS audit_runs (
 
 ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS sandbox_cost_ceiling_usd numeric(10,4) NOT NULL DEFAULT 0;
 ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS completing_at timestamptz;
+UPDATE audit_runs SET completing_at = now() WHERE status = 'completing' AND completing_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS idx_audit_runs_status ON audit_runs (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_runs_component ON audit_runs (component_id, created_at DESC);
