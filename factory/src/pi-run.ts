@@ -114,6 +114,19 @@ export type PiRunOutcome<T> =
   | { readonly ok: true; readonly usage: PiUsage; readonly output: T }
   | { readonly ok: false; readonly usage: PiUsage; readonly error: string };
 
+// Prose before the object can contain braces too, so each opening brace is tried in turn.
+function parseTrailingJsonObject(text: string): unknown {
+  const end = text.lastIndexOf("}");
+  for (let start = text.indexOf("{"); start !== -1 && start < end; start = text.indexOf("{", start + 1)) {
+    try {
+      return JSON.parse(text.slice(start, end + 1));
+    } catch {
+      // This brace starts prose, not the object.
+    }
+  }
+  return undefined;
+}
+
 export function readPiRun<T>(resultJson: string, outputSchema: z.ZodType<T>): PiRunOutcome<T> {
   const summary = piRunSummarySchema.parse(JSON.parse(resultJson));
 
@@ -145,13 +158,9 @@ export function readPiRun<T>(resultJson: string, outputSchema: z.ZodType<T>): Pi
     );
   }
 
-  const match = summary.finalText.match(/\{[\s\S]*\}/);
-  if (!match) return fail(`pi's final message contains no JSON object: ${summary.finalText.slice(0, 500)}`);
-  let json: unknown;
-  try {
-    json = JSON.parse(match[0]);
-  } catch (error) {
-    return fail(`pi's final JSON does not parse: ${error instanceof Error ? error.message : String(error)}`);
+  const json = parseTrailingJsonObject(summary.finalText);
+  if (json === undefined) {
+    return fail(`pi's final message contains no parsable JSON object; it ends with: ${summary.finalText.slice(-500)}`);
   }
   const parsed = outputSchema.safeParse(json);
   if (!parsed.success) {

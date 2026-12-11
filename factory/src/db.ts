@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS audit_runs (
 );
 
 ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS sandbox_cost_ceiling_usd numeric(10,4) NOT NULL DEFAULT 0;
+ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS completing_at timestamptz;
+UPDATE audit_runs SET completing_at = now() WHERE status = 'completing' AND completing_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS idx_audit_runs_status ON audit_runs (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_runs_component ON audit_runs (component_id, created_at DESC);
@@ -280,6 +282,7 @@ export interface AuditRunRow {
   summary: string | null;
   error: string | null;
   created_at: Date;
+  completing_at: Date | null;
   finished_at: Date | null;
 }
 
@@ -371,12 +374,19 @@ export async function pickNextComponentForScan(commitSha: string): Promise<Compo
 export async function setComponentStatus(
   componentId: string,
   status: string,
-  opts: { commitSha?: string; scanned?: boolean; spendDeltaUsd?: number; incrementRuns?: boolean } = {},
+  opts: {
+    commitSha?: string;
+    scanned?: boolean;
+    spendDeltaUsd?: number;
+    incrementRuns?: boolean;
+    // Verification results arrive after a newer discovery may have started on the component.
+    unlessScanning?: boolean;
+  } = {},
 ): Promise<void> {
   await ensureSchema();
   await getPool().query(
     `UPDATE pg_components
-     SET status = $2,
+     SET status = CASE WHEN $7 AND status = 'scanning' THEN status ELSE $2 END,
          last_commit_sha = COALESCE($3, last_commit_sha),
          last_scanned_at = CASE WHEN $4 THEN now() ELSE last_scanned_at END,
          spend_usd = spend_usd + $5,
@@ -390,6 +400,7 @@ export async function setComponentStatus(
       opts.scanned ?? false,
       opts.spendDeltaUsd ?? 0,
       opts.incrementRuns ?? false,
+      opts.unlessScanning ?? false,
     ],
   );
 }
@@ -474,7 +485,7 @@ export async function attachSandbox(runId: string, sandboxId: string): Promise<v
 export async function claimRunForCompletion(runId: string): Promise<boolean> {
   await ensureSchema();
   const { rows } = await getPool().query(
-    `UPDATE audit_runs SET status = 'completing' WHERE id = $1 AND status = 'running' RETURNING id`,
+    `UPDATE audit_runs SET status = 'completing', completing_at = now() WHERE id = $1 AND status = 'running' RETURNING id`,
     [runId],
   );
   return rows.length === 1;

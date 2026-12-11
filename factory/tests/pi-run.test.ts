@@ -72,11 +72,25 @@ describe("pi run extractor", () => {
 });
 
 describe("readPiRun", () => {
+  it("finds the JSON object after prose that contains braces", () => {
+    const text = 'The guard `if (len > MAX) { ereport(...); }` holds.\n{"findings":[{"title":"Overflow","severity":"medium"}]}';
+    const message = assistantEnd({ stopReason: "stop", content: [{ type: "text", text }] });
+    const outcome = readPiRun(summarize(eventsFile("braces.jsonl", [message])), outputSchema);
+    expect(outcome.ok && outcome.output).toEqual({ findings: [{ title: "Overflow", severity: "medium" }] });
+  });
+
   it("fails a run whose last turn ended in an error, keeping its usage", () => {
     const outcome = readPiRun(summarize(eventsFile("err.jsonl", [toolTurn, gatewayRateLimit])), outputSchema);
     expect(outcome.ok).toBe(false);
     expect(!outcome.ok && outcome.error).toMatch(/stopReason "error" after 1 attempt\(s\): .*REQUEST_LIMIT_EXCEEDED/);
     expect(outcome.usage.outputTokens).toBe(97);
+  });
+
+  it("fails a truncated result instead of accepting a nested object from it", () => {
+    const text = '{"findings":[{"title":"Overflow","severity":"high"}';
+    const message = assistantEnd({ stopReason: "stop", content: [{ type: "text", text }] });
+    const outcome = readPiRun(summarize(eventsFile("truncated.jsonl", [message])), outputSchema);
+    expect(!outcome.ok && outcome.error).toMatch(/^pi's final JSON does not match the expected shape/);
   });
 
   it("fails a run with no assistant message, no JSON, or JSON of the wrong shape", () => {
@@ -85,7 +99,7 @@ describe("readPiRun", () => {
 
     const prose = assistantEnd({ stopReason: "stop", content: [{ type: "text", text: "No issues found." }] });
     const noJson = readPiRun(summarize(eventsFile("prose.jsonl", [prose])), outputSchema);
-    expect(!noJson.ok && noJson.error).toMatch(/^pi's final message contains no JSON object/);
+    expect(!noJson.ok && noJson.error).toMatch(/^pi's final message contains no parsable JSON object; it ends with: No issues found\.$/);
 
     const wrong = assistantEnd({ stopReason: "stop", content: [{ type: "text", text: '{"findings":"none"}' }] });
     const wrongShape = readPiRun(summarize(eventsFile("wrong.jsonl", [wrong])), outputSchema);

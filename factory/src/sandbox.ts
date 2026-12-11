@@ -176,7 +176,7 @@ Instructions:
 2. Focus areas:
 ${input.component.focusAreas.map((f) => `   - ${f}`).join("\n")}
 3. For each genuinely suspicious issue, verify the full call chain from untrusted input to sink in the actual C files. Discard false positives, superuser-only bugs, and low-impact nits.
-4. Output ONLY a single JSON object (no markdown fences) matching this exact schema:
+4. Output ONLY a single JSON object (no markdown fences) matching this exact schema. If nothing qualifies, output {"findings": [], "notes": "..."}.
 {
   "findings": [
     {
