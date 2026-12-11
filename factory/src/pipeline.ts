@@ -404,7 +404,10 @@ async function failRun(run: db.AuditRunRow, error: string, usage: PiUsage): Prom
   const finding = await db.getFindingById(run.finding_id);
   if (!finding) throw new Error(`Verification run ${run.id} references missing finding ${run.finding_id}`);
   // A sibling slot already sent this candidate to triage.
-  if (finding.status !== "verifying") return;
+  if (finding.status !== "verifying") {
+    await db.setComponentStatus(run.component_id, "completed", { spendDeltaUsd: costUsd });
+    return;
+  }
   await db.setComponentStatus(run.component_id, "verifying", { spendDeltaUsd: costUsd });
   const failures = await db.countFailedVerificationRuns(run.finding_id, run.verifier_slot);
   if (failures >= MAX_RUN_ATTEMPTS) {
