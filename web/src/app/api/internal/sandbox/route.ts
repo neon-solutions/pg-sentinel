@@ -47,7 +47,7 @@ export async function POST(request: Request): Promise<Response> {
       const req = body.request;
       // The factory's Vercel budget reservations assume at most this shape.
       if (
-        !(req.vcpus >= 2 && req.vcpus <= MAX_VCPUS) ||
+        !(Number.isInteger(req.vcpus) && req.vcpus >= 2 && req.vcpus <= MAX_VCPUS) ||
         !(req.timeoutMs >= 5 * 60_000 && req.timeoutMs <= MAX_TIMEOUT_MS)
       ) {
         return NextResponse.json(
