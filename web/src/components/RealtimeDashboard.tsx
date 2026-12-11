@@ -125,8 +125,8 @@ function Hero({
       </h1>
       <p className="max-w-2xl text-base leading-relaxed text-ink-2">
         pg-sentinel scans the PostgreSQL master branch one subsystem at a time with deepsec. A
-        high or critical finding reaches human review only after four independent verifiers agree
-        on it.
+        high or critical finding reaches human review only after at least three of four
+        independent verifiers confirm it and none reject it.
       </p>
       <p className="max-w-2xl text-sm leading-relaxed text-ink-3">
         Findings stay private until a maintainer reviews them and reports them to the PostgreSQL
