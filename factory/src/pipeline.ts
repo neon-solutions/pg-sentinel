@@ -6,6 +6,7 @@ import {
   evaluateLaunchGate,
   evaluateQuorum,
   type LaunchGateDecision,
+  type SandboxShape,
   sandboxCostCeilingUsd,
   type Severity,
   type VerificationVote,
@@ -15,8 +16,6 @@ import * as db from "./db.ts";
 import { getEnv } from "./env.ts";
 import { postFactoryMessage } from "./messaging.ts";
 import * as sandbox from "./sandbox.ts";
-
-const RUN_TIMEOUT_MS = 50 * 60_000;
 
 const usageSchema = z
   .object({
@@ -327,8 +326,14 @@ async function processFinishedVerification(run: db.AuditRunRow, rawJson: string)
   }
 }
 
+function sandboxShape(run: db.AuditRunRow): SandboxShape {
+  return run.stage === "discovery" ? sandbox.DISCOVERY_SANDBOX : sandbox.VERIFICATION_SANDBOX;
+}
+
 async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
-  if (Date.now() - run.created_at.getTime() > RUN_TIMEOUT_MS) {
+  // The sandbox starts after the run row, so this fires before its session expires.
+  const timeoutMs = sandboxShape(run).timeoutMs;
+  if (Date.now() - run.created_at.getTime() > timeoutMs) {
     await db.finishRun({
       runId: run.id,
       status: "failed",
@@ -336,11 +341,11 @@ async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
       outputTokens: 0,
       cachedInputTokens: 0,
       costUsd: 0,
-      summary: `Run timed out after ${Math.round(RUN_TIMEOUT_MS / 60_000)}m.`,
+      summary: `Run timed out after ${Math.round(timeoutMs / 60_000)}m.`,
       error: "timeout",
     });
-    await stopAndSettleSandbox(run);
     if (run.stage === "discovery") await db.setComponentStatus(run.component_id, "queued");
+    await stopAndSettleSandbox(run);
     await postFactoryMessage({
       channel: "factory-control",
       actor: "orchestrator",
@@ -394,7 +399,7 @@ async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
 async function stopAndSettleSandbox(run: db.AuditRunRow): Promise<void> {
   if (!run.sandbox_id) return;
   if (!(await sandbox.stopSandbox(run.sandbox_id))) return;
-  const shape = run.stage === "discovery" ? sandbox.DISCOVERY_SANDBOX : sandbox.VERIFICATION_SANDBOX;
+  const shape = sandboxShape(run);
   // Memory bills in 1-minute increments; the extra minute covers rounding and teardown.
   const billedMs = Math.min(shape.timeoutMs, Date.now() - run.created_at.getTime() + 60_000);
   await db.settleSandboxCost(run.id, sandboxCostCeilingUsd({ vcpus: shape.vcpus, durationMs: billedMs }));

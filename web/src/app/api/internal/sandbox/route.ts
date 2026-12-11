@@ -59,6 +59,8 @@ export async function POST(request: Request): Promise<Response> {
         name: `pgs-${req.runId.replace(/[^a-zA-Z0-9-]/g, "-").slice(0, 48)}`,
         resources: { vcpus: req.vcpus },
         timeout: req.timeoutMs,
+        // Persistent sandboxes snapshot on every stop (billed storage) and resume on the next SDK call.
+        persistent: false,
         env: req.env,
         networkPolicy: req.allowedHosts.length > 0 ? { allow: req.allowedHosts } : undefined,
       });
