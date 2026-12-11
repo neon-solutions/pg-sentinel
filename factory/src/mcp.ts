@@ -129,7 +129,7 @@ function buildServer(): McpServer {
   mcp.registerTool(
     "resume_factory",
     {
-      description: "Resume scheduling of discovery and verification runs.",
+      description: "Resume scheduling of discovery, verification, and exploitation runs and clear any AI Gateway daily-limit cooldown.",
       inputSchema: z.object({}),
     },
     async () => {

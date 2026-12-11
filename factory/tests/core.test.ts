@@ -3,6 +3,7 @@ import {
   classifyDiscoverySeverity,
   evaluateLaunchGate,
   evaluateQuorum,
+  nextUtcMidnight,
   sandboxCostCeilingUsd,
   summarizeExploitSlots,
 } from "../src/budget.ts";
@@ -21,15 +22,43 @@ describe("budget & TPM gating", () => {
     totalBudgetUsd: 48_000,
     vercelReserved31dUsd: 100,
     vercelMonthlyBudgetUsd: 10_000,
+    gatewayLimitedUntil: null as Date | null,
   };
 
-  it("blocks launches when paused, over TPM ceiling, over daily/total budget, or at concurrency limit", () => {
+  it("blocks launches when paused, over TPM ceiling, over daily/total budget, gateway-limited, or at concurrency limit", () => {
     expect(evaluateLaunchGate(base)).toEqual({ allowed: true });
     expect(evaluateLaunchGate({ ...base, paused: true }).allowed).toBe(false);
     expect(evaluateLaunchGate({ ...base, runningCount: 4 }).allowed).toBe(false);
     expect(evaluateLaunchGate({ ...base, rollingInputTpm: 480_000 }).allowed).toBe(false);
     expect(evaluateLaunchGate({ ...base, dailySpendUsd: 1_500 }).allowed).toBe(false);
     expect(evaluateLaunchGate({ ...base, totalSpendUsd: 48_000 }).allowed).toBe(false);
+
+    const now = new Date("2026-12-11T23:30:00.000Z");
+    const blocked = evaluateLaunchGate({
+      ...base,
+      gatewayLimitedUntil: new Date("2026-12-12T00:00:00.000Z"),
+      now,
+    });
+    expect(blocked.allowed).toBe(false);
+    expect(!blocked.allowed && blocked.reason).toBe(
+      "ai_gateway_daily_limit_reached (until 2026-12-12T00:00:00.000Z)",
+    );
+    expect(
+      evaluateLaunchGate({
+        ...base,
+        gatewayLimitedUntil: new Date("2026-12-12T00:00:00.000Z"),
+        now: new Date("2026-12-12T00:00:00.000Z"),
+      }),
+    ).toEqual({ allowed: true });
+  });
+
+  it("computes the next UTC midnight from the error timestamp, not from when it is processed", () => {
+    expect(nextUtcMidnight(new Date("2026-12-11T23:59:59.000Z")).toISOString()).toBe(
+      "2026-12-12T00:00:00.000Z",
+    );
+    expect(nextUtcMidnight(new Date("2026-12-12T00:00:01.000Z")).toISOString()).toBe(
+      "2026-12-13T00:00:00.000Z",
+    );
   });
 
   it("stops new launches once 31-day Vercel sandbox reservations reach 90% of the monthly budget", () => {

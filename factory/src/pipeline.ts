@@ -5,6 +5,7 @@ import {
   evaluateLaunchGate,
   evaluateQuorum,
   type LaunchGateDecision,
+  nextUtcMidnight,
   type SandboxShape,
   sandboxCostCeilingUsd,
   type Severity,
@@ -16,9 +17,9 @@ import * as db from "./db.ts";
 import { getEnv } from "./env.ts";
 import { postFactoryMessage } from "./messaging.ts";
 import { isModelId, modelLabel, runCostUsd, type ModelId } from "./models.ts";
-import { NO_USAGE, readPiRun, type PiUsage } from "./pi-run.ts";
+import { NO_USAGE, readPiRun, type GatewayLimitKind, type PiUsage } from "./pi-run.ts";
 import * as sandbox from "./sandbox.ts";
-import { isScanDone, planScan } from "./scan-plan.ts";
+import { isScanDone, pickNextDiscovery, planScan } from "./scan-plan.ts";
 
 const MAX_RUN_ATTEMPTS = 3;
 const COMPLETING_GRACE_MS = 5 * 60_000;
@@ -499,7 +500,9 @@ async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
 }
 
 async function completeRun(run: db.AuditRunRow, poll: sandbox.SandboxPollResult): Promise<void> {
-  let failure: { error: string; usage: PiUsage } | undefined;
+  let failure:
+    | { error: string; usage: PiUsage; gatewayLimit?: GatewayLimitKind; finishedAt?: Date }
+    | undefined;
   try {
     if (poll.exitCode !== 0 || !poll.resultJson) {
       failure = { error: `Sandbox exited with code ${poll.exitCode ?? "unknown"}\n${poll.logTail}`, usage: NO_USAGE };
@@ -520,10 +523,68 @@ async function completeRun(run: db.AuditRunRow, poll: sandbox.SandboxPollResult)
     failure = { error: error instanceof Error ? error.message : String(error), usage: NO_USAGE };
   }
   try {
-    if (failure) await failRun(run, failure.error, failure.usage);
+    if (failure) {
+      if (failure.gatewayLimit) {
+        const occurredAt = new Date(Math.min((failure.finishedAt ?? run.created_at).getTime(), Date.now()));
+        await throttleRun(run, failure.gatewayLimit, failure.error, failure.usage, occurredAt);
+      } else {
+        await failRun(run, failure.error, failure.usage);
+      }
+    }
   } finally {
     await stopAndSettleSandbox(run);
   }
+}
+
+// Account-level AI Gateway limits are not run defects: keep the run out of the attempt counter
+// and halt new launches until the limit clears.
+async function throttleRun(
+  run: db.AuditRunRow,
+  limit: GatewayLimitKind,
+  error: string,
+  usage: PiUsage,
+  occurredAt: Date,
+): Promise<void> {
+  const costUsd = usageCostUsd(run, usage);
+  const label = modelLabel(run.model);
+  await db.finishRun({
+    runId: run.id,
+    status: "throttled",
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    cachedInputTokens: usage.cacheReadTokens,
+    costUsd,
+    summary: `${label} ${run.stage} run on ${run.component_id} throttled (${limit}).`,
+    error: error.slice(0, 2000),
+  });
+  await db.addComponentSpend(run.component_id, costUsd, { completedRun: false });
+
+  if (limit === "daily_spend") {
+    const until = await db.markGatewayDailyLimitHit(nextUtcMidnight(occurredAt));
+    if (until) {
+      await postFactoryMessage({
+        channel: "factory-control",
+        actor: "orchestrator",
+        kind: "gateway_daily_limit",
+        text: `AI Gateway daily spend limit reached; pausing new launches until ${until.toISOString()}.`,
+      });
+    }
+  } else if (await db.pauseFactoryIfRunning()) {
+    await postFactoryMessage({
+      channel: "factory-control",
+      actor: "orchestrator",
+      kind: "gateway_credits_exhausted",
+      text: "AI Gateway credit balance is below the required minimum; factory paused until credits are replenished and resume_factory is called.",
+    });
+  }
+
+  const channel = run.stage === "discovery" ? "factory-control" : "verification";
+  await postFactoryMessage({
+    channel,
+    actor: "orchestrator",
+    kind: "run_throttled",
+    text: `[${run.id}] ${label} ${run.stage} on ${run.component_id} throttled by AI Gateway (${limit}); slot preserved for retry after reset.`,
+  });
 }
 
 // The attempt cap keeps a deterministic failure from spending every minute.
@@ -624,6 +685,7 @@ async function evaluateCurrentLaunchGate(
     totalBudgetUsd: Number(settings.total_budget_usd),
     vercelReserved31dUsd: budget.vercelReserved31dUsd,
     vercelMonthlyBudgetUsd: env.VERCEL_MONTHLY_BUDGET_USD,
+    gatewayLimitedUntil: settings.gateway_limited_until,
   });
 }
 
@@ -864,16 +926,33 @@ async function launchExploitation(finding: db.FindingRow, slot: 1 | 2 | 3 | 4): 
 // Models still owed a run by a scan in progress come before starting a new scan.
 async function nextDiscovery(
   headSha: string | null,
+  activeByModel: ReadonlyMap<string, number>,
+  maxPerModel: number,
 ): Promise<{ component: db.ComponentRow; model: ModelId } | undefined> {
   const models = getEnv().AI_MODELS;
-  for (const component of await db.listScanningComponents()) {
-    const [model] = planScan(models, await db.listScanRuns(component.id), MAX_RUN_ATTEMPTS).pending;
-    if (model) return { component, model };
+  const scanningComponents = await db.listScanningComponents();
+  const scanning = await Promise.all(
+    scanningComponents.map(async (component) => ({
+      componentId: component.id,
+      runs: await db.listScanRuns(component.id),
+    })),
+  );
+  const choice = pickNextDiscovery({
+    models,
+    scanning,
+    activeByModel,
+    maxPerModel,
+    maxAttempts: MAX_RUN_ATTEMPTS,
+  });
+  if (!choice) return undefined;
+  if (choice.kind === "resume") {
+    const component = scanningComponents.find((c) => c.id === choice.componentId);
+    return component ? { component, model: choice.model } : undefined;
   }
   if (!headSha) return undefined;
   const next = await db.pickNextComponentForScan(headSha);
   const component = next && (await db.startComponentScan(next.id, headSha));
-  return component ? { component, model: models[0]! } : undefined;
+  return component ? { component, model: choice.model } : undefined;
 }
 
 export async function tick(): Promise<{
@@ -912,7 +991,9 @@ export async function tick(): Promise<{
     );
   }
 
-  const gate = await evaluateCurrentLaunchGate(settings, stillRunning.length);
+  // Re-read settings because syncing completed runs above may have recorded a gateway limit or auto-pause.
+  const currentSettings = await db.getSettings();
+  const gate = await evaluateCurrentLaunchGate(currentSettings, stillRunning.length);
 
   if (!gate.allowed) {
     return {
@@ -925,25 +1006,45 @@ export async function tick(): Promise<{
 
   const started: string[] = [];
   const availableSlots = env.MAX_CONCURRENT_RUNS - stillRunning.length;
+  const activeByModel = new Map<string, number>();
+  for (const run of stillRunning) {
+    activeByModel.set(run.model, (activeByModel.get(run.model) ?? 0) + 1);
+  }
+  const recordModelLaunch = (model: ModelId) => {
+    activeByModel.set(model, (activeByModel.get(model) ?? 0) + 1);
+  };
 
   try {
     for (let i = 0; i < availableSlots; i++) {
-      const nextVerify = await db.nextPendingVerificationSlot();
+      if (env.AI_MODELS.every((m) => (activeByModel.get(m) ?? 0) >= env.MAX_CONCURRENT_RUNS_PER_MODEL)) {
+        break;
+      }
+      const allowedSlots = new Set(
+        ([1, 2, 3, 4] as const).filter(
+          (slot) => (activeByModel.get(verifierModel(slot)) ?? 0) < env.MAX_CONCURRENT_RUNS_PER_MODEL,
+        ),
+      );
+      const nextVerify = await db.nextPendingVerificationSlot(allowedSlots);
       if (nextVerify) {
         started.push(await launchVerification(nextVerify.finding, nextVerify.slot));
+        recordModelLaunch(verifierModel(nextVerify.slot));
         continue;
       }
-      const nextExploit = await db.nextPendingExploitSlot(MAX_RUN_ATTEMPTS);
+      const nextExploit = await db.nextPendingExploitSlot(MAX_RUN_ATTEMPTS, allowedSlots);
       if (nextExploit) {
         const launch = await launchExploitation(nextExploit.finding, nextExploit.slot);
         // A failed slot is still free, so retrying inside this tick would spin on it. The next tick retries.
         if (launch.status === "failed") break;
-        if (launch.status === "launched") started.push(launch.runId);
+        if (launch.status === "launched") {
+          started.push(launch.runId);
+          recordModelLaunch(verifierModel(nextExploit.slot));
+        }
         continue;
       }
-      const next = await nextDiscovery(commitSha);
+      const next = await nextDiscovery(commitSha, activeByModel, env.MAX_CONCURRENT_RUNS_PER_MODEL);
       if (!next) break;
       started.push((await launchDiscovery(next.component, next.model)).id);
+      recordModelLaunch(next.model);
     }
   } catch (error) {
     // A broker failure is likely to repeat for every launch in this tick; the next tick retries.

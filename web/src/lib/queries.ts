@@ -33,7 +33,7 @@ export interface PublicRunRow {
   id: string;
   component_id: string;
   engine: "deepsec" | "pi";
-  status: "queued" | "running" | "completing" | "completed" | "failed" | "cancelled";
+  status: "queued" | "running" | "completing" | "completed" | "failed" | "throttled" | "cancelled";
   model: string;
   thinking_level: string;
   commit_sha: string;

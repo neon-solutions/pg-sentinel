@@ -29,6 +29,7 @@ const envSchema = z.object({
   AI_MODELS: modelListSchema.default([...MODEL_IDS]),
   AI_THINKING_LEVEL: z.enum(["minimal", "low", "medium", "high", "xhigh"]).default("high"),
   MAX_CONCURRENT_RUNS: z.coerce.number().int().min(1).max(8).default(8),
+  MAX_CONCURRENT_RUNS_PER_MODEL: z.coerce.number().int().min(1).max(8).default(2),
   TPM_INPUT_CEILING: z.coerce.number().int().min(50_000).max(1_200_000).default(450_000),
   DAILY_BUDGET_USD: z.coerce.number().positive().default(500),
   TOTAL_BUDGET_USD: z.coerce.number().positive().default(50_000),

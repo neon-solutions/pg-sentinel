@@ -47,6 +47,13 @@ export interface LaunchGateInput {
   readonly totalBudgetUsd: number;
   readonly vercelReserved31dUsd: number;
   readonly vercelMonthlyBudgetUsd: number;
+  readonly gatewayLimitedUntil: Date | null;
+  readonly now?: Date;
+}
+
+// Verified against live Neon AI Gateway 429 Retry-After headers: daily spend limits reset at 00:00 UTC.
+export function nextUtcMidnight(at: Date): Date {
+  return new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate() + 1));
 }
 
 export type LaunchGateDecision =
@@ -74,6 +81,13 @@ export function evaluateLaunchGate(input: LaunchGateInput): LaunchGateDecision {
     return {
       allowed: false,
       reason: `daily_budget_reached ($${input.dailySpendUsd.toFixed(2)} >= $${input.dailyBudgetUsd.toFixed(2)})`,
+    };
+  }
+  const nowMs = (input.now ?? new Date()).getTime();
+  if (input.gatewayLimitedUntil && input.gatewayLimitedUntil.getTime() > nowMs) {
+    return {
+      allowed: false,
+      reason: `ai_gateway_daily_limit_reached (until ${input.gatewayLimitedUntil.toISOString()})`,
     };
   }
   if (input.runningCount >= input.maxConcurrentRuns) {
