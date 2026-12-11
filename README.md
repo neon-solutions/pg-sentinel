@@ -2,16 +2,16 @@
 
 An open-source, autonomous security audit factory for `postgres/postgres` (`master`).
 
-`pg-sentinel` partitions the PostgreSQL source tree into 18 trust-boundary and data-flow subsystems, runs continuous defensive source-code audits with [`deepsec`](https://www.npmjs.com/package/deepsec) and [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) powered by Neon AI Gateway (`gemini-4-neon`, high thinking), coordinates runs through an embedded [`message-layer`](https://www.npmjs.com/package/message-layer) audit bus, and streams sanitized telemetry live to a public Next.js dashboard via Neon Realtime.
+`pg-sentinel` partitions the PostgreSQL source tree into 18 trust-boundary and data-flow subsystems, runs continuous defensive source-code audits with the [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) agent on Neon AI Gateway (`gemini-4-neon`, high thinking), coordinates runs through an embedded [`message-layer`](https://www.npmjs.com/package/message-layer) audit bus, and streams sanitized telemetry live to a public Next.js dashboard via Neon Realtime.
 
 ## Anti-noise 2-stage pipeline
 
 1. **First-principles PostgreSQL partitioning (`factory/src/components.ts`)**  
    Divides `postgres/postgres` `master` into 18 subsystems ranked by attacker exposure (wire protocol & authentication, SQL parser & planner, row-level security & ACL enforcement, PL executors, TLS/crypto, logical replication, TOAST & varlena, WAL recovery, catalog & extension loading, contrib modules, and more).
-2. **Stage 1: Discovery (`deepsec` + Neon AI Gateway)**  
-   Each component runs inside an ephemeral Vercel Sandbox with strict host egress allowlisting. Findings below `medium` are discarded. `medium` findings are logged quietly without triggering escalation. Only `high` and `critical` findings advance to Stage 2.
-3. **Stage 2: 4-Agent Verification Quorum (2 `deepsec` + 2 `pi`)**  
-   Every `high` or `critical` candidate is independently audited across 4 isolated sandboxes by skeptical verifiers (2 `deepsec` slots + 2 independent `pi` slots, with automatic fallback to `pi` when a candidate cannot be targeted by `deepsec`). A finding becomes a private review report only when at least 3 of 4 agents confirm it, zero agents reject it, average confidence is at least 0.75, and the path is reachable without superuser privileges.
+2. **Stage 1: Discovery (`pi` + Neon AI Gateway)**  
+   Each component runs inside an ephemeral Vercel Sandbox with strict host egress allowlisting, checked out at the exact target commit. A run counts only when the agent finishes its turn and returns JSON in the expected shape; anything else is a failed run that keeps its token spend, and a component gets three attempts per commit. When the gateway returns `REQUEST_LIMIT_EXCEEDED`, the sandbox waits for the TPM window to reset and resumes the same pi session. Findings below `medium` are discarded. `medium` findings are logged quietly without triggering escalation. Only `high` and `critical` findings advance to Stage 2.
+3. **Stage 2: 4-Agent Verification Quorum**  
+   Every `high` or `critical` candidate is independently audited across 4 isolated sandboxes by skeptical `pi` verifiers, each with its own review angle. A slot that fails three times sends the candidate to human triage. A finding becomes a private review report only when at least 3 of 4 agents confirm it, zero agents reject it, average confidence is at least 0.75, and the path is reachable without superuser privileges.
 
 ## Architecture
 
@@ -39,7 +39,7 @@ get_budget_status   Inspect AI Gateway spend, rolling 60s TPM, Vercel sandbox re
 list_components     List all 18 PostgreSQL trust-boundary components and status
 list_runs           List recent discovery and 4-agent verification runs
 get_run             Inspect one run including live sandbox log tail
-trigger_component   Start a Stage 1 deepsec scan on a specific component ID
+trigger_component   Start a Stage 1 discovery scan on a specific component ID
 list_reports        [PRIVATE] List quorum-confirmed high/critical reports
 get_report          [PRIVATE] Read the full markdown report for human review
 pause_factory       Pause scheduling of new runs

@@ -29,7 +29,6 @@ Strict anti-noise rules:
 export function buildVerificationPrompt(
   finding: CandidateFindingContext,
   slot: 1 | 2 | 3 | 4,
-  engine: "deepsec" | "pi",
 ): string {
   const roleAngle: Record<1 | 2 | 3 | 4, string> = {
     1: "Revalidation Auditor #1 (Call-Chain & Git-History Verification): Trace every caller from the network/SQL entry point down to the reported line and check git history to confirm this issue is not already mitigated or patched.",
@@ -38,7 +37,7 @@ export function buildVerificationPrompt(
     4: "Independent Skeptic Auditor #4 (Privilege & Invariant Audit): Independently verify ACL checks, SECURITY_RESTRICTED_OPERATION guards, Assert() vs runtime ereport() behavior, and whether the claimed severity matches PostgreSQL Security Team criteria.",
   };
 
-  return `You are ${roleAngle[slot]} (engine: ${engine}).
+  return `You are ${roleAngle[slot]}.
 
 You are independently verifying a candidate security finding on \`postgres/postgres\` \`master\` (commit \`${finding.commitSha}\`).
 Do NOT trust the candidate summary blindly. Read the actual C source files in the repository from scratch and try to DISPROVE it first.

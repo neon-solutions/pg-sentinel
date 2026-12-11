@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Open-source PostgreSQL security audit software factory built on Neon Functions, Lakebase Postgres, Neon AI Gateway, Neon Realtime, message-layer, and deepsec",
+  "description": "Open-source PostgreSQL security audit software factory built on Neon Functions, Lakebase Postgres, Neon AI Gateway, Neon Realtime, message-layer, and the pi coding agent",
   "license": "Apache-2.0",
   "scripts": {
     "typecheck": "tsc --noEmit",

@@ -15,19 +15,12 @@ import { getComponentById } from "./components.ts";
 import * as db from "./db.ts";
 import { getEnv } from "./env.ts";
 import { postFactoryMessage } from "./messaging.ts";
+import { NO_USAGE, readPiRun, type PiUsage } from "./pi-run.ts";
 import * as sandbox from "./sandbox.ts";
 
-const usageSchema = z
-  .object({
-    inputTokens: z.number().nonnegative().default(0),
-    outputTokens: z.number().nonnegative().default(0),
-    cachedInputTokens: z.number().nonnegative().default(0),
-  })
-  .default({ inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 });
+const MAX_RUN_ATTEMPTS = 3;
 
 const discoveryOutputSchema = z.object({
-  engine: z.string().default("deepsec"),
-  rawCandidatesReviewed: z.number().int().nonnegative().default(0),
   findings: z
     .array(
       z.object({
@@ -42,7 +35,6 @@ const discoveryOutputSchema = z.object({
     )
     .default([]),
   notes: z.string().optional(),
-  usage: usageSchema,
 });
 
 const verificationOutputSchema = z.object({
@@ -54,7 +46,6 @@ const verificationOutputSchema = z.object({
   reasoning: z.string().min(1),
   verifiedCallChain: z.string().nullable().optional(),
   recommendedFix: z.string().nullable().optional(),
-  usage: usageSchema,
 });
 
 async function fetchTargetCommitSha(repo: string, branch: string): Promise<string | null> {
@@ -131,13 +122,16 @@ ${v.recommended_fix ? `\n**Recommended defensive patch:** ${v.recommended_fix}` 
 `;
 }
 
-async function processFinishedDiscovery(run: db.AuditRunRow, rawJson: string): Promise<void> {
-  const parsed = discoveryOutputSchema.parse(JSON.parse(rawJson));
-  const costUsd = estimateUsdCost(
-    parsed.usage.inputTokens,
-    parsed.usage.outputTokens,
-    parsed.usage.cachedInputTokens,
-  );
+function usageCostUsd(usage: PiUsage): number {
+  return estimateUsdCost(usage.inputTokens, usage.outputTokens, usage.cacheReadTokens);
+}
+
+async function processFinishedDiscovery(
+  run: db.AuditRunRow,
+  parsed: z.infer<typeof discoveryOutputSchema>,
+  usage: PiUsage,
+): Promise<void> {
+  const costUsd = usageCostUsd(usage);
 
   let majorCount = 0;
   let mediumCount = 0;
@@ -198,9 +192,9 @@ async function processFinishedDiscovery(run: db.AuditRunRow, rawJson: string): P
   await db.finishRun({
     runId: run.id,
     status: "completed",
-    inputTokens: parsed.usage.inputTokens,
-    outputTokens: parsed.usage.outputTokens,
-    cachedInputTokens: parsed.usage.cachedInputTokens,
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    cachedInputTokens: usage.cacheReadTokens,
     costUsd,
     findingsRawCount: parsed.findings.length,
     findingsMajorCount: majorCount,
@@ -218,23 +212,21 @@ async function processFinishedDiscovery(run: db.AuditRunRow, rawJson: string): P
 
   await postFactoryMessage({
     channel: "scan-runs",
-    actor: "deepsec-runner",
+    actor: "pi-auditor",
     kind: "discovery_completed",
     text: `[${run.id}] ${sanitizedSummary} Spend: $${costUsd.toFixed(4)}.`,
   });
 }
 
-async function processFinishedVerification(run: db.AuditRunRow, rawJson: string): Promise<void> {
+async function processFinishedVerification(
+  run: db.AuditRunRow,
+  parsed: z.infer<typeof verificationOutputSchema>,
+  usage: PiUsage,
+): Promise<void> {
   if (!run.finding_id || !run.verifier_slot) {
     throw new Error(`Verification run ${run.id} missing finding_id or verifier_slot`);
   }
-
-  const parsed = verificationOutputSchema.parse(JSON.parse(rawJson));
-  const costUsd = estimateUsdCost(
-    parsed.usage.inputTokens,
-    parsed.usage.outputTokens,
-    parsed.usage.cachedInputTokens,
-  );
+  const costUsd = usageCostUsd(usage);
 
   const votes = await db.recordVerificationVote({
     findingId: run.finding_id,
@@ -254,23 +246,27 @@ async function processFinishedVerification(run: db.AuditRunRow, rawJson: string)
   await db.finishRun({
     runId: run.id,
     status: "completed",
-    inputTokens: parsed.usage.inputTokens,
-    outputTokens: parsed.usage.outputTokens,
-    cachedInputTokens: parsed.usage.cachedInputTokens,
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    cachedInputTokens: usage.cacheReadTokens,
     costUsd,
-    summary: `Verification slot ${run.verifier_slot}/4 (${run.engine}) voted ${parsed.verdict} (confidence ${parsed.confidence.toFixed(2)}).`,
+    summary: `Verification slot ${run.verifier_slot}/4 voted ${parsed.verdict} (confidence ${parsed.confidence.toFixed(2)}).`,
   });
 
-  await db.setComponentStatus(run.component_id, "verifying", {
+  // A failed sibling slot can already have sent this candidate to triage.
+  const finding = await db.getFindingById(run.finding_id);
+  const stillVerifying = finding?.status === "verifying";
+  await db.setComponentStatus(run.component_id, stillVerifying ? "verifying" : "completed", {
     spendDeltaUsd: costUsd,
     incrementRuns: true,
   });
+  if (!stillVerifying) return;
 
   await postFactoryMessage({
     channel: "verification",
-    actor: run.engine === "deepsec" ? "deepsec-runner" : "pi-verifier",
+    actor: "pi-verifier",
     kind: "verification_vote",
-    text: `[${run.id}] Quorum vote ${votes.length}/4 on component ${run.component_id} (${run.engine}): ${parsed.verdict} (confidence ${parsed.confidence.toFixed(2)}).`,
+    text: `[${run.id}] Quorum vote ${votes.length}/4 on component ${run.component_id}: ${parsed.verdict} (confidence ${parsed.confidence.toFixed(2)}).`,
   });
 
   if (votes.length >= 4) {
@@ -334,24 +330,13 @@ async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
   // The sandbox starts after the run row, so polling stops before its session expires.
   const timeoutMs = sandboxShape(run).timeoutMs;
   if (Date.now() - run.created_at.getTime() > timeoutMs) {
-    await db.finishRun({
-      runId: run.id,
-      status: "failed",
-      inputTokens: 0,
-      outputTokens: 0,
-      cachedInputTokens: 0,
-      costUsd: 0,
-      summary: `Run timed out after ${Math.round(timeoutMs / 60_000)}m.`,
-      error: "timeout",
-    });
-    if (run.stage === "discovery") await db.setComponentStatus(run.component_id, "queued");
-    await stopAndSettleSandbox(run);
-    await postFactoryMessage({
-      channel: "factory-control",
-      actor: "orchestrator",
-      kind: "run_timeout",
-      text: `[${run.id}] ${run.stage} run on ${run.component_id} timed out and sandbox was terminated.`,
-    });
+    // A run still "completing" this late lost its worker mid-processing.
+    if (run.status === "running" && !(await db.claimRunForCompletion(run.id))) return;
+    try {
+      await failRun(run, `Run timed out after ${Math.round(timeoutMs / 60_000)}m.`, NO_USAGE);
+    } finally {
+      await stopAndSettleSandbox(run);
+    }
     return;
   }
 
@@ -360,39 +345,84 @@ async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
   if (!poll.done) return;
   if (!(await db.claimRunForCompletion(run.id))) return;
 
+  let failure: { error: string; usage: PiUsage } | undefined;
   try {
     if (poll.exitCode !== 0 || !poll.resultJson) {
-      throw new Error(`Sandbox exited with code ${poll.exitCode ?? "unknown"}\n${poll.logTail}`);
-    }
-    if (run.stage === "discovery") {
-      await processFinishedDiscovery(run, poll.resultJson);
+      failure = { error: `Sandbox exited with code ${poll.exitCode ?? "unknown"}\n${poll.logTail}`, usage: NO_USAGE };
+    } else if (run.stage === "discovery") {
+      const outcome = readPiRun(poll.resultJson, discoveryOutputSchema);
+      if (outcome.ok) await processFinishedDiscovery(run, outcome.output, outcome.usage);
+      else failure = { ...outcome, error: `${outcome.error}\n${poll.logTail}` };
     } else {
-      await processFinishedVerification(run, poll.resultJson);
+      const outcome = readPiRun(poll.resultJson, verificationOutputSchema);
+      if (outcome.ok) await processFinishedVerification(run, outcome.output, outcome.usage);
+      else failure = { ...outcome, error: `${outcome.error}\n${poll.logTail}` };
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    await db.finishRun({
-      runId: run.id,
-      status: "failed",
-      inputTokens: 0,
-      outputTokens: 0,
-      cachedInputTokens: 0,
-      costUsd: 0,
-      summary: `${run.stage} run on ${run.component_id} failed.`,
-      error: message.slice(0, 2000),
+    failure = { error: error instanceof Error ? error.message : String(error), usage: NO_USAGE };
+  }
+  try {
+    if (failure) await failRun(run, failure.error, failure.usage);
+  } finally {
+    await stopAndSettleSandbox(run);
+  }
+}
+
+// The attempt cap keeps a deterministic failure from spending every minute.
+async function failRun(run: db.AuditRunRow, error: string, usage: PiUsage): Promise<void> {
+  const costUsd = usageCostUsd(usage);
+  await db.finishRun({
+    runId: run.id,
+    status: "failed",
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    cachedInputTokens: usage.cacheReadTokens,
+    costUsd,
+    summary: `${run.stage} run on ${run.component_id} failed.`,
+    error: error.slice(0, 2000),
+  });
+
+  if (run.stage === "discovery") {
+    const failures = await db.countFailedDiscoveryRuns(run.component_id, run.commit_sha);
+    const exhausted = failures >= MAX_RUN_ATTEMPTS;
+    await db.setComponentStatus(run.component_id, exhausted ? "failed" : "queued", {
+      commitSha: exhausted ? run.commit_sha : undefined,
+      spendDeltaUsd: costUsd,
     });
-    if (run.stage === "discovery") {
-      await db.setComponentStatus(run.component_id, "queued");
-    }
     await postFactoryMessage({
       channel: "factory-control",
       actor: "orchestrator",
       kind: "run_failed",
-      text: `[${run.id}] ${run.stage} run on ${run.component_id} failed; component returned to queue.`,
+      text: exhausted
+        ? `[${run.id}] Discovery on ${run.component_id} failed ${failures} times at ${run.commit_sha.slice(0, 10)}; waiting for the next commit.`
+        : `[${run.id}] Discovery on ${run.component_id} failed (attempt ${failures}/${MAX_RUN_ATTEMPTS}); component returned to queue.`,
     });
-  } finally {
-    await stopAndSettleSandbox(run);
+    return;
   }
+
+  if (!run.finding_id || !run.verifier_slot) return;
+  const finding = await db.getFindingById(run.finding_id);
+  if (!finding) throw new Error(`Verification run ${run.id} references missing finding ${run.finding_id}`);
+  // A sibling slot already sent this candidate to triage.
+  if (finding.status !== "verifying") {
+    await db.setComponentStatus(run.component_id, "completed", { spendDeltaUsd: costUsd });
+    return;
+  }
+  await db.setComponentStatus(run.component_id, "verifying", { spendDeltaUsd: costUsd });
+  const failures = await db.countFailedVerificationRuns(run.finding_id, run.verifier_slot);
+  if (failures >= MAX_RUN_ATTEMPTS) {
+    await db.finalizeFindingStatus(run.finding_id, "needs_triage", finding.severity);
+    await db.setComponentStatus(run.component_id, "completed");
+  }
+  await postFactoryMessage({
+    channel: "factory-control",
+    actor: "orchestrator",
+    kind: "run_failed",
+    text:
+      failures >= MAX_RUN_ATTEMPTS
+        ? `[${run.id}] Verification slot ${run.verifier_slot}/4 on ${run.component_id} failed ${failures} times; candidate held for human triage.`
+        : `[${run.id}] Verification slot ${run.verifier_slot}/4 on ${run.component_id} failed (attempt ${failures}/${MAX_RUN_ATTEMPTS}); slot will be retried.`,
+  });
 }
 
 // An unconfirmed stop keeps the full reservation; the sandbox may run to its timeout.
@@ -449,11 +479,11 @@ async function launchDiscovery(componentId: string): Promise<db.AuditRunRow> {
     id: runId,
     componentId: component.id,
     stage: "discovery",
-    engine: "deepsec",
+    engine: "pi",
     model: env.AI_MODEL,
     thinkingLevel: env.AI_THINKING_LEVEL,
     commitSha,
-    summary: `Deepsec discovery scan queued on ${component.name} (${commitSha.slice(0, 10)}).`,
+    summary: `Discovery scan queued on ${component.name} (${commitSha.slice(0, 10)}).`,
     sandboxCostCeilingUsd: sandboxCostCeilingUsd({
       vcpus: sandbox.DISCOVERY_SANDBOX.vcpus,
       durationMs: sandbox.DISCOVERY_SANDBOX.timeoutMs,
@@ -473,7 +503,7 @@ async function launchDiscovery(componentId: string): Promise<db.AuditRunRow> {
       channel: "scan-runs",
       actor: "orchestrator",
       kind: "discovery_started",
-      text: `[${runId}] Launched deepsec discovery sandbox (${sandboxId}) on ${component.id} @ ${commitSha.slice(0, 10)} using ${env.AI_MODEL} (${env.AI_THINKING_LEVEL}).`,
+      text: `[${runId}] Launched discovery sandbox (${sandboxId}) on ${component.id} @ ${commitSha.slice(0, 10)} using ${env.AI_MODEL} (${env.AI_THINKING_LEVEL}).`,
     });
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
@@ -539,12 +569,12 @@ export async function tick(): Promise<{
         componentId: nextVerify.finding.component_id,
         findingId: nextVerify.finding.id,
         stage: "verification",
-        engine: nextVerify.engine,
+        engine: "pi",
         verifierSlot: nextVerify.slot,
         model: env.AI_MODEL,
         thinkingLevel: env.AI_THINKING_LEVEL,
         commitSha: nextVerify.finding.commit_sha,
-        summary: `Verification slot ${nextVerify.slot}/4 (${nextVerify.engine}) launched for ${nextVerify.finding.component_id}.`,
+        summary: `Verification slot ${nextVerify.slot}/4 launched for ${nextVerify.finding.component_id}.`,
         sandboxCostCeilingUsd: sandboxCostCeilingUsd({
           vcpus: sandbox.VERIFICATION_SANDBOX.vcpus,
           durationMs: sandbox.VERIFICATION_SANDBOX.timeoutMs,
@@ -565,7 +595,6 @@ export async function tick(): Promise<{
             commitSha: nextVerify.finding.commit_sha,
           },
           slot: nextVerify.slot,
-          engine: nextVerify.engine,
         });
         await db.attachSandbox(runId, sandboxId);
         started.push(runId);
@@ -573,7 +602,7 @@ export async function tick(): Promise<{
           channel: "verification",
           actor: "orchestrator",
           kind: "verification_started",
-          text: `[${runId}] Launched independent verifier slot ${nextVerify.slot}/4 (${nextVerify.engine}) in sandbox ${sandboxId} for ${nextVerify.finding.component_id}.`,
+          text: `[${runId}] Launched independent verifier slot ${nextVerify.slot}/4 in sandbox ${sandboxId} for ${nextVerify.finding.component_id}.`,
         });
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
@@ -591,7 +620,7 @@ export async function tick(): Promise<{
       continue;
     }
 
-    // Priority 2: Launch Stage 1 deepsec discovery scan on the next priority Postgres component.
+    // Priority 2: Launch Stage 1 discovery scan on the next priority Postgres component.
     if (!commitSha) break;
     const nextComp = await db.pickNextComponentForScan(commitSha);
     if (!nextComp) break;
