@@ -86,6 +86,13 @@ describe("readPiRun", () => {
     expect(outcome.usage.outputTokens).toBe(97);
   });
 
+  it("fails a truncated result instead of accepting a nested object from it", () => {
+    const text = '{"findings":[{"title":"Overflow","severity":"high"}';
+    const message = assistantEnd({ stopReason: "stop", content: [{ type: "text", text }] });
+    const outcome = readPiRun(summarize(eventsFile("truncated.jsonl", [message])), outputSchema);
+    expect(!outcome.ok && outcome.error).toMatch(/^pi's final JSON does not match the expected shape/);
+  });
+
   it("fails a run with no assistant message, no JSON, or JSON of the wrong shape", () => {
     const empty = readPiRun(summarize(eventsFile("empty.jsonl", ["not json"])), outputSchema);
     expect(!empty.ok && empty.error).toBe("pi produced no assistant message (1 unparsable output lines).");

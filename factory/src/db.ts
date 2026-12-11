@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS audit_runs (
 );
 
 ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS sandbox_cost_ceiling_usd numeric(10,4) NOT NULL DEFAULT 0;
+ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS completing_at timestamptz;
 
 CREATE INDEX IF NOT EXISTS idx_audit_runs_status ON audit_runs (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_runs_component ON audit_runs (component_id, created_at DESC);
@@ -280,6 +281,7 @@ export interface AuditRunRow {
   summary: string | null;
   error: string | null;
   created_at: Date;
+  completing_at: Date | null;
   finished_at: Date | null;
 }
 
@@ -482,7 +484,7 @@ export async function attachSandbox(runId: string, sandboxId: string): Promise<v
 export async function claimRunForCompletion(runId: string): Promise<boolean> {
   await ensureSchema();
   const { rows } = await getPool().query(
-    `UPDATE audit_runs SET status = 'completing' WHERE id = $1 AND status = 'running' RETURNING id`,
+    `UPDATE audit_runs SET status = 'completing', completing_at = now() WHERE id = $1 AND status = 'running' RETURNING id`,
     [runId],
   );
   return rows.length === 1;

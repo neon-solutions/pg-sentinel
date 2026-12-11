@@ -33,8 +33,7 @@ const discoveryOutputSchema = z.object({
         callChain: z.string().nullable().optional(),
         recommendedFix: z.string().nullable().optional(),
       }),
-    )
-    .default([]),
+    ),
   notes: z.string().optional(),
 });
 
@@ -352,7 +351,7 @@ async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
 
   if (run.status === "running") {
     if (!(await db.claimRunForCompletion(run.id))) return;
-  } else if (Date.now() - run.created_at.getTime() <= timeoutMs + COMPLETING_GRACE_MS) {
+  } else if (Date.now() - (run.completing_at ?? run.created_at).getTime() <= COMPLETING_GRACE_MS) {
     // Another tick may still be processing a late result; past the grace period its worker is gone.
     return;
   }
