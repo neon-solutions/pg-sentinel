@@ -190,9 +190,10 @@ ALTER TABLE public_findings_ledger ADD COLUMN IF NOT EXISTS model text;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_runs_active_discovery ON audit_runs (component_id, model)
   WHERE stage = 'discovery' AND status IN ('running', 'completing');
 
--- Public data never ties a candidate to a subsystem before disclosure.
+-- Removes the candidate-to-subsystem link from public tables. Verification run ids start with ver_.
 ALTER TABLE public_findings_ledger DROP COLUMN IF EXISTS component_id;
-DELETE FROM factory_feed WHERE channel = '#verification' OR (kind = 'run_failed' AND body LIKE '%Verification slot%');
+DELETE FROM factory_feed
+WHERE channel = '#verification' OR left(body, 5) = '[ver_' OR (kind = 'run_failed' AND body LIKE '%Verification slot%');
 UPDATE factory_feed
 SET body = regexp_replace(body, ': [0-9]+ major[+] queued for 4-agent verification, [0-9]+ medium logged, [0-9]+ below-medium discarded[.]', '.')
 WHERE kind = 'discovery_completed' AND body LIKE '%major+ queued%';
@@ -751,13 +752,18 @@ export async function recordDiscoveryFinding(input: {
   return { id, inserted: true };
 }
 
+// Verification and the public counts both wait for the next UTC day. Verification launched right after a
+// discovery run, or a count that moved when it finished, would show which subsystem the candidate is in:
+// verification spend and the discovery runs it holds back are public.
+const FOUND_BEFORE_TODAY = "created_at < date_trunc('day', now())";
+
 export async function nextPendingVerificationSlot(): Promise<
   { finding: FindingRow; slot: 1 | 2 | 3 | 4 } | undefined
 > {
   await ensureSchema();
   const pool = getPool();
   const { rows: verifying } = await pool.query<FindingRow>(
-    `SELECT * FROM findings WHERE status = 'verifying' ORDER BY created_at ASC`,
+    `SELECT * FROM findings WHERE status = 'verifying' AND ${FOUND_BEFORE_TODAY} ORDER BY created_at ASC`,
   );
   for (const finding of verifying) {
     const { rows: existing } = await pool.query<{ verifier_slot: number }>(
@@ -970,10 +976,6 @@ export async function appendPublicFeed(input: {
   );
 }
 
-// Public counts include only candidates found before the current UTC day, so a new candidate can't be
-// matched to the discovery run that just finished on one subsystem.
-const PUBLIC_FINDINGS_AS_OF_TODAY = "created_at < date_trunc('day', now())";
-
 export async function getPublicSummary(): Promise<{
   settings: {
     paused: boolean;
@@ -1028,7 +1030,7 @@ export async function getPublicSummary(): Promise<{
         COUNT(*) FILTER (WHERE status = 'logged_medium') AS medium_logged,
         COUNT(*) FILTER (WHERE status IN ('rejected', 'needs_triage')) AS rejected
       FROM public_findings_ledger
-      WHERE ${PUBLIC_FINDINGS_AS_OF_TODAY}
+      WHERE ${FOUND_BEFORE_TODAY}
     `),
   ]);
 

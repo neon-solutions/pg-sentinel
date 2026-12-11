@@ -104,10 +104,9 @@ export interface InitialDashboardData {
 // Disclosure-safe SQL queries ONLY. Private tables (findings, verification_votes,
 // security_reports) are never referenced anywhere in the web application.
 //
-// Nothing public ties a candidate to a subsystem before disclosure: run-level data covers discovery
-// only, because a verification run follows a candidate, and finding counts include only candidates
-// found before the current UTC day, so they can't be matched to the discovery run that just finished.
-// Realtime rejects now() in live queries, so the day start is a parameter, renewed on every reseal.
+// Run-level data covers discovery only, because a verification run follows a candidate. Finding counts
+// include only candidates found before the current UTC day, so a count can't move when a discovery run
+// finishes. Realtime rejects now() in live queries, so the day start is a parameter, renewed on every reseal.
 const PUBLIC_FINDINGS_AS_OF_TODAY = "created_at < $1::timestamptz";
 
 function startOfUtcDay(): string {
