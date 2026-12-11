@@ -399,12 +399,14 @@ async function processFinishedExploit(
     text: `[${run.id}] Exploit slot ${run.verifier_slot}/4 (${label}) on ${run.component_id}: ${parsed.outcome}.`,
   });
 
-  await settleExploitation(finding);
+  await settleExploitation(finding.id);
 }
 
 // Closes the exploitation round when one slot reproduced the issue or every slot is done trying.
-async function settleExploitation(finding: db.FindingRow): Promise<void> {
-  if (finding.status !== "exploiting") return;
+// The row is re-read so a caller holding a stale copy can't finalize a round a sibling already closed.
+async function settleExploitation(findingId: string): Promise<void> {
+  const finding = await db.getFindingById(findingId);
+  if (!finding || finding.status !== "exploiting") return;
   const results = await db.getExploitResults(finding.id);
   const slots = await Promise.all(
     ([1, 2, 3, 4] as const).map(async (slot) => ({
@@ -558,7 +560,7 @@ async function failRun(run: db.AuditRunRow, error: string, usage: PiUsage): Prom
     const failures = await db.countFailedExploitRuns(run.finding_id, run.verifier_slot);
     const exhausted = failures >= MAX_RUN_ATTEMPTS;
     // An exhausted slot can be the last thing the round was waiting for; settle before posting.
-    await settleExploitation(finding);
+    await settleExploitation(finding.id);
     await postFactoryMessage({
       channel: "verification",
       actor: "orchestrator",
@@ -760,13 +762,18 @@ async function launchVerification(finding: db.FindingRow, slot: 1 | 2 | 3 | 4): 
   return runId;
 }
 
-// Returns undefined when the launch failed; the run is recorded and the round settled either way,
-// so one broken slot can't starve discovery by aborting the tick's launch loop.
-async function launchExploitation(finding: db.FindingRow, slot: 1 | 2 | 3 | 4): Promise<string | undefined> {
+type ExploitLaunch =
+  | { readonly status: "launched"; readonly runId: string }
+  | { readonly status: "duplicate" }
+  | { readonly status: "failed" };
+
+// A failed launch never rethrows: one broken slot can't starve discovery by aborting the tick loop.
+async function launchExploitation(finding: db.FindingRow, slot: 1 | 2 | 3 | 4): Promise<ExploitLaunch> {
   const env = getEnv();
   const model = verifierModel(slot);
   const label = modelLabel(model);
   const runId = `exp_${randomUUID().slice(0, 12)}`;
+  const startedAtMs = Date.now();
   let runCreated = false;
   let sandboxId: string | undefined;
   try {
@@ -812,13 +819,23 @@ async function launchExploitation(finding: db.FindingRow, slot: 1 | 2 | 3 | 4): 
       kind: "exploit_started",
       text: `[${runId}] Launched ${label} as exploit slot ${slot}/4 in sandbox ${sandboxId} for ${finding.component_id}.`,
     });
-    return runId;
+    return { status: "launched", runId };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     // A unique-index conflict means an overlapping tick already owns this slot; nothing to settle.
     const duplicate = message.includes("idx_audit_runs_active_exploit");
     if (sandboxId) await sandbox.stopSandbox(sandboxId);
     if (runCreated) {
+      // The reservation only stands while a sandbox can actually burn it.
+      await db.settleSandboxCost(
+        runId,
+        sandboxId
+          ? sandboxCostCeilingUsd({
+              vcpus: sandbox.EXPLOIT_SANDBOX.vcpus,
+              durationMs: Date.now() - startedAtMs + 60_000,
+            })
+          : 0,
+      );
       await db.finishRun({
         runId,
         status: "failed",
@@ -830,18 +847,17 @@ async function launchExploitation(finding: db.FindingRow, slot: 1 | 2 | 3 | 4): 
         error: message,
       });
     }
-    if (!duplicate) {
-      console.error(`[pipeline] exploit slot ${slot} launch failed for ${finding.id}:`, error);
-      await postFactoryMessage({
-        channel: "verification",
-        actor: "orchestrator",
-        kind: "run_failed",
-        text: `[${runId}] Exploit slot ${slot}/4 (${label}) on ${finding.component_id} failed to launch: ${message.slice(0, 400)}`,
-      });
-      // A counted launch failure can be the last thing the round was waiting for.
-      await settleExploitation(finding);
-    }
-    return undefined;
+    if (duplicate) return { status: "duplicate" };
+    console.error(`[pipeline] exploit slot ${slot} launch failed for ${finding.id}:`, error);
+    // A counted launch failure can be the last thing the round was waiting for; settle before posting.
+    await settleExploitation(finding.id);
+    await postFactoryMessage({
+      channel: "verification",
+      actor: "orchestrator",
+      kind: "run_failed",
+      text: `[${runId}] Exploit slot ${slot}/4 (${label}) on ${finding.component_id} failed to launch: ${message.slice(0, 400)}`,
+    });
+    return { status: "failed" };
   }
 }
 
@@ -885,6 +901,17 @@ export async function tick(): Promise<{
   }
 
   const stillRunning = await db.activeRuns();
+  // A settle that crashed mid-round leaves the candidate exploiting with no active run to close it.
+  const activeFindingIds = new Set(
+    stillRunning.filter((r) => r.finding_id).map((r) => r.finding_id),
+  );
+  for (const finding of await db.listExploitingFindings()) {
+    if (activeFindingIds.has(finding.id)) continue;
+    await settleExploitation(finding.id).catch((error) =>
+      console.error(`[pipeline] failed settling exploitation for ${finding.id}:`, error),
+    );
+  }
+
   const gate = await evaluateCurrentLaunchGate(settings, stillRunning.length);
 
   if (!gate.allowed) {
@@ -908,8 +935,10 @@ export async function tick(): Promise<{
       }
       const nextExploit = await db.nextPendingExploitSlot(MAX_RUN_ATTEMPTS);
       if (nextExploit) {
-        const exploitRunId = await launchExploitation(nextExploit.finding, nextExploit.slot);
-        if (exploitRunId) started.push(exploitRunId);
+        const launch = await launchExploitation(nextExploit.finding, nextExploit.slot);
+        // A failed slot is still free, so retrying inside this tick would spin on it. The next tick retries.
+        if (launch.status === "failed") break;
+        if (launch.status === "launched") started.push(launch.runId);
         continue;
       }
       const next = await nextDiscovery(commitSha);

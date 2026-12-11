@@ -817,6 +817,14 @@ export async function nextPendingVerificationSlot(): Promise<
   return undefined;
 }
 
+export async function listExploitingFindings(): Promise<FindingRow[]> {
+  await ensureSchema();
+  const { rows } = await getPool().query<FindingRow>(
+    `SELECT * FROM findings WHERE status = 'exploiting' ORDER BY updated_at ASC`,
+  );
+  return rows;
+}
+
 export async function countFailedExploitRuns(findingId: string, slot: number): Promise<number> {
   await ensureSchema();
   const { rows } = await getPool().query<{ n: string }>(
