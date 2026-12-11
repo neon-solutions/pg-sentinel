@@ -403,7 +403,7 @@ export async function startComponentScan(componentId: string, commitSha: string)
   await ensureSchema();
   const { rows } = await getPool().query<ComponentRow>(
     `UPDATE pg_components
-     SET status = 'scanning', scan_commit_sha = $2, scan_started_at = now(), updated_at = now()
+     SET status = 'scanning', scan_commit_sha = $2, scan_started_at = date_trunc('milliseconds', now()), updated_at = now()
      WHERE id = $1 AND status <> 'scanning'
      RETURNING *`,
     [componentId, commitSha],
@@ -435,7 +435,7 @@ const STATUS_FROM_FINDINGS = `CASE WHEN EXISTS (
 ) THEN 'verifying' ELSE 'completed' END`;
 
 // Matching the start time keeps a stale decision about a finished scan from closing a newer one.
-// pg returns timestamps truncated to milliseconds.
+// The start is stored at millisecond precision so it survives the round trip through a JS Date.
 export async function finishComponentScan(
   componentId: string,
   scanStartedAt: Date,
@@ -448,7 +448,7 @@ export async function finishComponentScan(
          last_commit_sha = scan_commit_sha,
          last_scanned_at = CASE WHEN $3 = 'scanned' THEN now() ELSE last_scanned_at END,
          updated_at = now()
-     WHERE id = $1 AND status = 'scanning' AND date_trunc('milliseconds', scan_started_at) = $2`,
+     WHERE id = $1 AND status = 'scanning' AND scan_started_at = $2`,
     [componentId, scanStartedAt, outcome],
   );
 }
