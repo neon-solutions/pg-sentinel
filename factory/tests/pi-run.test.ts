@@ -1,14 +1,15 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { PI_EXTRACT_PATH, piSandboxFiles, readPiRun } from "../src/pi-run.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "pi-run-"));
 const extractor = join(dir, "pi-extract.cjs");
 writeFileSync(extractor, piSandboxFiles()[PI_EXTRACT_PATH]!);
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 function assistantEnd(message: Record<string, unknown>): string {
   return JSON.stringify({ type: "message_end", message: { role: "assistant", content: [], ...message } });

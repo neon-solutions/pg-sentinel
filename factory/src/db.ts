@@ -484,7 +484,8 @@ export async function countFailedDiscoveryRuns(componentId: string, commitSha: s
   await ensureSchema();
   const { rows } = await getPool().query<{ n: string }>(
     `SELECT COUNT(*) AS n FROM audit_runs
-     WHERE component_id = $1 AND commit_sha = $2 AND stage = 'discovery' AND status = 'failed'`,
+     WHERE component_id = $1 AND commit_sha = $2 AND stage = 'discovery' AND status = 'failed'
+       AND sandbox_id IS NOT NULL`,
     [componentId, commitSha],
   );
   return Number(rows[0]!.n);
@@ -494,7 +495,8 @@ export async function countFailedVerificationRuns(findingId: string, slot: numbe
   await ensureSchema();
   const { rows } = await getPool().query<{ n: string }>(
     `SELECT COUNT(*) AS n FROM audit_runs
-     WHERE finding_id = $1 AND verifier_slot = $2 AND stage = 'verification' AND status = 'failed'`,
+     WHERE finding_id = $1 AND verifier_slot = $2 AND stage = 'verification' AND status = 'failed'
+       AND sandbox_id IS NOT NULL`,
     [findingId, slot],
   );
   return Number(rows[0]!.n);

@@ -253,10 +253,14 @@ async function processFinishedVerification(
     summary: `Verification slot ${run.verifier_slot}/4 voted ${parsed.verdict} (confidence ${parsed.confidence.toFixed(2)}).`,
   });
 
-  await db.setComponentStatus(run.component_id, "verifying", {
+  // A failed sibling slot can already have sent this candidate to triage.
+  const finding = await db.getFindingById(run.finding_id);
+  const stillVerifying = finding?.status === "verifying";
+  await db.setComponentStatus(run.component_id, stillVerifying ? "verifying" : "completed", {
     spendDeltaUsd: costUsd,
     incrementRuns: true,
   });
+  if (!stillVerifying) return;
 
   await postFactoryMessage({
     channel: "verification",
@@ -341,28 +345,30 @@ async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
   if (!poll.done) return;
   if (!(await db.claimRunForCompletion(run.id))) return;
 
+  let failure: { error: string; usage: PiUsage } | undefined;
   try {
     if (poll.exitCode !== 0 || !poll.resultJson) {
-      await failRun(run, `Sandbox exited with code ${poll.exitCode ?? "unknown"}\n${poll.logTail}`, NO_USAGE);
+      failure = { error: `Sandbox exited with code ${poll.exitCode ?? "unknown"}\n${poll.logTail}`, usage: NO_USAGE };
     } else if (run.stage === "discovery") {
       const outcome = readPiRun(poll.resultJson, discoveryOutputSchema);
       if (outcome.ok) await processFinishedDiscovery(run, outcome.output, outcome.usage);
-      else await failRun(run, outcome.error, outcome.usage);
+      else failure = outcome;
     } else {
       const outcome = readPiRun(poll.resultJson, verificationOutputSchema);
       if (outcome.ok) await processFinishedVerification(run, outcome.output, outcome.usage);
-      else await failRun(run, outcome.error, outcome.usage);
+      else failure = outcome;
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    await failRun(run, message, NO_USAGE);
+    failure = { error: error instanceof Error ? error.message : String(error), usage: NO_USAGE };
+  }
+  try {
+    if (failure) await failRun(run, failure.error, failure.usage);
   } finally {
     await stopAndSettleSandbox(run);
   }
 }
 
-// After MAX_RUN_ATTEMPTS failures a discovery waits for the next target commit and a
-// verification sends its finding to human triage, so a deterministic failure stops spending.
+// The attempt cap keeps a deterministic failure from spending every minute.
 async function failRun(run: db.AuditRunRow, error: string, usage: PiUsage): Promise<void> {
   const costUsd = usageCostUsd(usage);
   await db.finishRun({
@@ -395,11 +401,14 @@ async function failRun(run: db.AuditRunRow, error: string, usage: PiUsage): Prom
   }
 
   if (!run.finding_id || !run.verifier_slot) return;
+  const finding = await db.getFindingById(run.finding_id);
+  if (!finding) throw new Error(`Verification run ${run.id} references missing finding ${run.finding_id}`);
+  // A sibling slot already sent this candidate to triage.
+  if (finding.status !== "verifying") return;
   await db.setComponentStatus(run.component_id, "verifying", { spendDeltaUsd: costUsd });
   const failures = await db.countFailedVerificationRuns(run.finding_id, run.verifier_slot);
   if (failures >= MAX_RUN_ATTEMPTS) {
-    const finding = await db.getFindingById(run.finding_id);
-    await db.finalizeFindingStatus(run.finding_id, "needs_triage", finding?.severity ?? "high");
+    await db.finalizeFindingStatus(run.finding_id, "needs_triage", finding.severity);
     await db.setComponentStatus(run.component_id, "completed");
   }
   await postFactoryMessage({

@@ -114,7 +114,7 @@ function buildPiModelsJson(gatewayBaseUrl: string, modelId: string): string {
   );
 }
 
-// Fetching the exact SHA fails loudly when it is gone, instead of auditing a different commit.
+// Fetch by SHA so a missing commit fails the run.
 function checkoutCommands(repo: string, commitSha: string, depth: number): string {
   return `git init --quiet /tmp/postgres
 cd /tmp/postgres
@@ -131,9 +131,12 @@ function sandboxScript(input: {
   modelRef: string;
   thinking: string;
   promptFile: string;
+  timeoutMs: number;
 }): string {
   return `#!/usr/bin/env bash
 set -euo pipefail
+# Leaves time to summarize before the factory gives up on the run.
+DEADLINE=$(( $(date +%s) + ${Math.floor(input.timeoutMs / 1000) - 180} ))
 mkdir -p /tmp/out ~/.pi/agent
 exec > /tmp/out/run.log 2>&1
 trap 'code=$?; echo "$code" > /tmp/out/status.tmp && mv /tmp/out/status.tmp /tmp/out/status' EXIT
@@ -206,6 +209,7 @@ ${input.component.focusAreas.map((f) => `   - ${f}`).join("\n")}
         modelRef: `neon/${env.AI_MODEL}`,
         thinking: env.AI_THINKING_LEVEL,
         promptFile: "/tmp/config/discovery-prompt.md",
+        timeoutMs: DISCOVERY_SANDBOX.timeoutMs,
       }),
       env: {
         NEON_AI_GATEWAY_TOKEN: env.NEON_AI_GATEWAY_TOKEN,
@@ -245,6 +249,7 @@ export async function startVerificationSandbox(input: {
         modelRef: `neon/${env.AI_MODEL}`,
         thinking: env.AI_THINKING_LEVEL,
         promptFile: "/tmp/config/verify-prompt.md",
+        timeoutMs: VERIFICATION_SANDBOX.timeoutMs,
       }),
       env: {
         NEON_AI_GATEWAY_TOKEN: env.NEON_AI_GATEWAY_TOKEN,

@@ -57,12 +57,14 @@ export function piSandboxFiles(): Record<string, string> {
 }
 
 // Bash that runs pi against a prompt file and writes the run summary to /tmp/out/result.json.
-// Expects `pi` on PATH and the working directory set to the checkout under audit.
+// Expects `pi` on PATH, the checkout under audit as the working directory, and $DEADLINE
+// (epoch seconds) before which the summary must be written.
 export function piRunCommands(input: { modelRef: string; thinking: string; promptFile: string }): string {
   return `PI_ARGS=(--print --mode json --no-mcp --session-dir /tmp/pi-sessions --session-id audit --thinking "${input.thinking}" --model "${input.modelRef}")
 attempt=1
 pi "\${PI_ARGS[@]}" @${input.promptFile} > /tmp/out/pi-1.jsonl 2>> /tmp/out/pi-stderr.log || true
-while [ "$attempt" -le ${MAX_RATE_LIMIT_RESUMES} ] && node ${PI_EXTRACT_PATH} rate-limited "/tmp/out/pi-$attempt.jsonl"; do
+while [ "$attempt" -le ${MAX_RATE_LIMIT_RESUMES} ] && [ $(( $(date +%s) + ${RATE_LIMIT_WAIT_SECONDS} )) -lt "$DEADLINE" ] \\
+  && node ${PI_EXTRACT_PATH} rate-limited "/tmp/out/pi-$attempt.jsonl"; do
   echo "[pg-sentinel] AI Gateway rate limit on attempt $attempt; resuming the pi session in ${RATE_LIMIT_WAIT_SECONDS}s"
   sleep ${RATE_LIMIT_WAIT_SECONDS}
   attempt=$((attempt + 1))
