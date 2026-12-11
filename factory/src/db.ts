@@ -253,6 +253,9 @@ export async function ensureSchema(): Promise<void> {
         open_weights: MODELS[id].openWeights,
       }));
       await pool.query(`UPDATE factory_settings SET models = $1::jsonb WHERE id = 1`, [JSON.stringify(models)]);
+      if (process.env.DAILY_BUDGET_USD !== undefined) {
+        await pool.query(`UPDATE factory_settings SET daily_budget_usd = $1 WHERE id = 1`, [env.DAILY_BUDGET_USD]);
+      }
       for (const component of PG_COMPONENTS) {
         await upsertComponent(pool, component);
       }

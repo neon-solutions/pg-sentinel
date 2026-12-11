@@ -3,6 +3,15 @@
 import { createRealtimeClient } from "@neon/realtime/client";
 import { RealtimeProvider, useLiveQuery } from "@neon/realtime-react";
 import { useCallback, useMemo } from "react";
+import {
+  computeDailyLimitState,
+  computeDailySpendUsd,
+  parseTimestampMs,
+  resolveComponentDisplayStatus,
+  resolveReferenceNowMs,
+  resolveRunDisplayStatus,
+  type DailyLimitState,
+} from "@/lib/daily-limit";
 import type {
   InitialDashboardData,
   PublicComponentRow,
@@ -19,6 +28,7 @@ interface Props {
   realtimeUrl: string | null;
   sealed: SealedDashboardQueries | null;
   initial: InitialDashboardData;
+  renderedAtMs: number;
 }
 
 const REPO_URL = "https://github.com/neon-solutions/pg-sentinel";
@@ -37,7 +47,9 @@ function formatCompact(n: number): string {
 
 function formatRelative(iso: string | null): string {
   if (!iso) return "—";
-  const deltaSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  const ts = parseTimestampMs(iso);
+  if (!Number.isFinite(ts)) return "—";
+  const deltaSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
   if (deltaSec < 60) return `${deltaSec}s ago`;
   if (deltaSec < 3600) return `${Math.floor(deltaSec / 60)}m ago`;
   if (deltaSec < 86_400) return `${Math.floor(deltaSec / 3600)}h ago`;
@@ -50,7 +62,8 @@ const STATUS_STYLES: Record<string, { label: string; dot: string; text: string }
   scanning: { label: "Scanning", dot: "bg-neon", text: "text-ink" },
   completed: { label: "Done", dot: "bg-ink-3", text: "text-ink-2" },
   failed: { label: "Failed", dot: "bg-red-400", text: "text-red-300" },
-  throttled: { label: "Throttled", dot: "bg-ink-3", text: "text-ink-3" },
+  throttled: { label: "Deferred", dot: "border border-ink-3", text: "text-ink-3" },
+  scheduled_tomorrow: { label: "Scheduled tomorrow", dot: "border border-ink-3", text: "text-ink-3" },
   cancelled: { label: "Cancelled", dot: "bg-ink-3", text: "text-ink-3" },
   queued: { label: "Queued", dot: "border border-ink-3", text: "text-ink-3" },
   paused: { label: "Paused", dot: "bg-ink-3", text: "text-ink-3" },
@@ -59,8 +72,8 @@ const STATUS_STYLES: Record<string, { label: string; dot: string; text: string }
 function Status({ value }: { value: string }) {
   const style = STATUS_STYLES[value] ?? { label: value, dot: "bg-line", text: "text-ink-3" };
   return (
-    <span className={`inline-flex items-center gap-2 ${style.text}`}>
-      <span className={`size-1.5 rounded-full ${style.dot}`} />
+    <span className={`inline-flex items-center gap-2 sm:whitespace-nowrap ${style.text}`}>
+      <span className={`size-1.5 shrink-0 rounded-full ${style.dot}`} />
       {style.label}
     </span>
   );
@@ -95,14 +108,18 @@ function Header({ live }: { live: boolean }) {
 function MetaLine({
   settings,
   latestRun,
+  dailyLimit,
 }: {
   settings: PublicSettingsRow;
   latestRun: PublicRunRow | undefined;
+  dailyLimit: DailyLimitState;
 }) {
+  const dailyBudgetLabel = Number(settings.daily_budget_usd).toLocaleString("en-US");
   const parts = [
     `${settings.target_repo}@${settings.last_commit_sha?.slice(0, 7) ?? settings.target_branch}`,
     latestRun && `${latestRun.thinking_level} thinking`,
     settings.paused && "paused",
+    !settings.paused && dailyLimit.pausedForDay && `$${dailyBudgetLabel}/day limit reached · resumes 00:00 UTC`,
   ].filter(Boolean);
 
   return (
@@ -121,10 +138,12 @@ function Hero({
   settings,
   latestRun,
   models,
+  dailyLimit,
 }: {
   settings: PublicSettingsRow | undefined;
   latestRun: PublicRunRow | undefined;
   models: readonly PublicModelRow[];
+  dailyLimit: DailyLimitState;
 }) {
   const verifiersPerModel = models.length >= 4;
   return (
@@ -144,7 +163,7 @@ function Hero({
         Findings stay private until a maintainer reviews them and reports them to the PostgreSQL
         Security Team. This page shows counts only.
       </p>
-      {settings && <MetaLine settings={settings} latestRun={latestRun} />}
+      {settings && <MetaLine settings={settings} latestRun={latestRun} dailyLimit={dailyLimit} />}
     </section>
   );
 }
@@ -174,24 +193,23 @@ function Stats({
   components,
   findingCounts,
   tokens,
+  dailySpend,
+  dailyLimit,
+  nowMs,
 }: {
   settings: PublicSettingsRow | undefined;
   components: readonly PublicComponentRow[];
   findingCounts: PublicFindingCountsRow | undefined;
   tokens: readonly PublicTokenBucketRow[];
+  dailySpend: number;
+  dailyLimit: DailyLimitState;
+  nowMs: number;
 }) {
-  const now = Date.now();
-  const dayStart = new Date();
-  dayStart.setUTCHours(0, 0, 0, 0);
-
   const completedRuns = settings?.completed_runs ?? 0;
   const totalSpend = Number(settings?.total_spend_usd || 0);
   const activeRuns = settings?.active_runs ?? 0;
-  const dailySpend = tokens
-    .filter((t) => new Date(t.recorded_at).getTime() >= dayStart.getTime())
-    .reduce((sum, t) => sum + Number(t.cost_usd || 0), 0);
   const inputTpm = tokens
-    .filter((t) => now - new Date(t.recorded_at).getTime() <= 60_000)
+    .filter((t) => nowMs - parseTimestampMs(t.recorded_at) <= 60_000)
     .reduce((sum, t) => sum + Number(t.input_tokens || 0), 0);
   const scanned = components.filter((c) => c.last_scanned_at).length;
   const inProgress = components.filter((c) => c.status === "scanning").length;
@@ -202,7 +220,11 @@ function Stats({
 
   return (
     <section className="grid grid-cols-2 gap-px border-y border-line bg-line lg:grid-cols-6">
-      <Stat label="Completed runs" value={String(completedRuns)} detail={`${activeRuns} running now`} />
+      <Stat
+        label="Completed runs"
+        value={String(completedRuns)}
+        detail={activeRuns === 0 && dailyLimit.pausedForDay ? "Paused until 00:00 UTC" : `${activeRuns} running now`}
+      />
       <Stat
         label="AI Gateway spend"
         value={formatUsd(totalSpend)}
@@ -220,7 +242,11 @@ function Stats({
       <Stat
         label="Subsystems scanned"
         value={`${scanned} / ${components.length}`}
-        detail={`${inProgress} in progress`}
+        detail={
+          activeRuns === 0 && dailyLimit.pausedForDay && inProgress > 0
+            ? `${inProgress} scheduled tomorrow`
+            : `${inProgress} in progress`
+        }
       />
       <Stat
         label="Confirmed findings"
@@ -294,7 +320,15 @@ function ModelsTable({ models }: { models: readonly PublicModelRow[] }) {
   );
 }
 
-function ComponentsTable({ components }: { components: readonly PublicComponentRow[] }) {
+function ComponentsTable({
+  components,
+  pausedForDay,
+  activeRuns,
+}: {
+  components: readonly PublicComponentRow[];
+  pausedForDay: boolean;
+  activeRuns: number;
+}) {
   return (
     <section>
       <SectionHeading title="Subsystems" meta="Ordered by attacker exposure" />
@@ -303,7 +337,7 @@ function ComponentsTable({ components }: { components: readonly PublicComponentR
           <tr>
             <th className={`${TH} hidden w-12 sm:table-cell`}>Tier</th>
             <th className={TH}>Subsystem</th>
-            <th className={`${TH} w-24 sm:w-32`}>Status</th>
+            <th className={`${TH} w-28 sm:w-44`}>Status</th>
             <th className={`${TH} hidden w-20 text-right sm:table-cell`}>Runs</th>
             <th className={`${TH} hidden w-24 text-right sm:table-cell`}>Spend</th>
             <th className={`${TH} w-20 text-right sm:w-24`}>Last scan</th>
@@ -316,8 +350,8 @@ function ComponentsTable({ components }: { components: readonly PublicComponentR
               <td className={`${TD} pr-4`} title={c.trust_boundary}>
                 {c.name}
               </td>
-              <td className={TD}>
-                <Status value={c.status} />
+              <td className={`${TD} pr-3`}>
+                <Status value={resolveComponentDisplayStatus(c.status, { pausedForDay, activeRuns })} />
               </td>
               <td className={`${TD} hidden text-right text-ink-2 tabular-nums sm:table-cell`}>{c.runs_count}</td>
               <td className={`${TD} hidden text-right text-ink-2 tabular-nums sm:table-cell`}>
@@ -338,10 +372,14 @@ function RunsTable({
   runs,
   componentNames,
   modelLabels,
+  pausedForDay,
+  nowMs,
 }: {
   runs: readonly PublicRunRow[];
   componentNames: ReadonlyMap<string, string>;
   modelLabels: ReadonlyMap<string, string>;
+  pausedForDay: boolean;
+  nowMs: number;
 }) {
   const visible = runs.slice(0, 15);
   return (
@@ -355,18 +393,20 @@ function RunsTable({
             <tr>
               <th className={TH}>Subsystem</th>
               <th className={TH}>Model</th>
-              <th className={`${TH} w-24 sm:w-28`}>Status</th>
+              <th className={`${TH} w-24 sm:w-40`}>Status</th>
               <th className={`${TH} hidden w-20 text-right sm:table-cell`}>Tokens</th>
-              <th className={`${TH} w-20 text-right`}>Started</th>
+              <th className={`${TH} w-16 text-right sm:w-20`}>Started</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-line">
             {visible.map((run) => (
               <tr key={run.id}>
-                <td className={`${TD} pr-4`}>{componentNames.get(run.component_id) ?? run.component_id}</td>
-                <td className={`${TD} whitespace-nowrap pr-4 text-ink-2`}>{modelLabels.get(run.model) ?? run.model}</td>
-                <td className={TD}>
-                  <Status value={run.status} />
+                <td className={`${TD} pr-3 sm:pr-4`}>{componentNames.get(run.component_id) ?? run.component_id}</td>
+                <td className={`${TD} pr-3 text-ink-2 sm:whitespace-nowrap sm:pr-4`}>
+                  {modelLabels.get(run.model) ?? run.model}
+                </td>
+                <td className={`${TD} pr-2 sm:pr-3`}>
+                  <Status value={resolveRunDisplayStatus(run, { pausedForDay, nowMs })} />
                 </td>
                 <td className={`${TD} hidden text-right text-ink-2 tabular-nums sm:table-cell`}>
                   {formatCompact(Number(run.input_tokens || 0) + Number(run.output_tokens || 0))}
@@ -439,6 +479,7 @@ function DashboardView({
   tokens,
   feed,
   live,
+  renderedAtMs,
 }: {
   settings: PublicSettingsRow | undefined;
   components: readonly PublicComponentRow[];
@@ -448,22 +489,45 @@ function DashboardView({
   tokens: readonly PublicTokenBucketRow[];
   feed: readonly PublicFeedRow[];
   live: boolean;
+  renderedAtMs: number;
 }) {
   const componentNames = useMemo(() => new Map(components.map((c) => [c.id, c.name])), [components]);
   const modelLabels = useMemo(() => new Map(models.map((m) => [m.model, m.label])), [models]);
+  const referenceNowMs = resolveReferenceNowMs(renderedAtMs, settings?.last_tick_at);
+  const dailySpend = computeDailySpendUsd(tokens, referenceNowMs);
+  const dailyLimit = computeDailyLimitState({ settings, dailySpendUsd: dailySpend, nowMs: referenceNowMs });
+  const activeRuns = settings?.active_runs ?? 0;
 
   return (
     <div className="min-h-screen">
       <Header live={live} />
       <main className="mx-auto max-w-6xl px-5 sm:px-8">
-        <Hero settings={settings} latestRun={runs[0]} models={models} />
-        <Stats settings={settings} components={components} findingCounts={findingCounts} tokens={tokens} />
+        <Hero settings={settings} latestRun={runs[0]} models={models} dailyLimit={dailyLimit} />
+        <Stats
+          settings={settings}
+          components={components}
+          findingCounts={findingCounts}
+          tokens={tokens}
+          dailySpend={dailySpend}
+          dailyLimit={dailyLimit}
+          nowMs={referenceNowMs}
+        />
         <div className="mt-14 space-y-14">
           <ModelsTable models={models} />
-          <ComponentsTable components={components} />
+          <ComponentsTable
+            components={components}
+            pausedForDay={dailyLimit.pausedForDay}
+            activeRuns={activeRuns}
+          />
           <div className="grid gap-14 lg:grid-cols-12 lg:gap-10">
             <div className="lg:col-span-7">
-              <RunsTable runs={runs} componentNames={componentNames} modelLabels={modelLabels} />
+              <RunsTable
+                runs={runs}
+                componentNames={componentNames}
+                modelLabels={modelLabels}
+                pausedForDay={dailyLimit.pausedForDay}
+                nowMs={referenceNowMs}
+              />
             </div>
             <div className="lg:col-span-5">
               <Activity feed={feed} />
@@ -479,9 +543,11 @@ function DashboardView({
 function LiveDashboardInner({
   sealed,
   initial,
+  renderedAtMs,
 }: {
   sealed: SealedDashboardQueries;
   initial: InitialDashboardData;
+  renderedAtMs: number;
 }) {
   const refreshAll = useCallback(async (): Promise<SealedDashboardQueries> => {
     const res = await fetch("/api/realtime/seal", { method: "POST" });
@@ -530,11 +596,12 @@ function LiveDashboardInner({
       tokens={tokensQuery.data ?? initial.tokens}
       feed={feedQuery.data ?? initial.feed}
       live={runsQuery.status === "live" || componentsQuery.status === "live"}
+      renderedAtMs={renderedAtMs}
     />
   );
 }
 
-export function RealtimeDashboard({ realtimeUrl, sealed, initial }: Props) {
+export function RealtimeDashboard({ realtimeUrl, sealed, initial, renderedAtMs }: Props) {
   const client = useMemo(
     () => (realtimeUrl ? createRealtimeClient({ url: realtimeUrl }) : null),
     [realtimeUrl],
@@ -551,13 +618,14 @@ export function RealtimeDashboard({ realtimeUrl, sealed, initial }: Props) {
         tokens={initial.tokens}
         feed={initial.feed}
         live={false}
+        renderedAtMs={renderedAtMs}
       />
     );
   }
 
   return (
     <RealtimeProvider client={client}>
-      <LiveDashboardInner sealed={sealed} initial={initial} />
+      <LiveDashboardInner sealed={sealed} initial={initial} renderedAtMs={renderedAtMs} />
     </RealtimeProvider>
   );
 }

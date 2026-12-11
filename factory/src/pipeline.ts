@@ -559,14 +559,17 @@ async function throttleRun(
   });
   await db.addComponentSpend(run.component_id, costUsd, { completedRun: false });
 
+  let stillPausedForDay = false;
   if (limit === "daily_spend") {
-    const until = await db.markGatewayDailyLimitHit(nextUtcMidnight(occurredAt));
+    const resetAt = nextUtcMidnight(occurredAt);
+    stillPausedForDay = resetAt.getTime() > Date.now();
+    const until = await db.markGatewayDailyLimitHit(resetAt);
     if (until) {
       await postFactoryMessage({
         channel: "factory-control",
         actor: "orchestrator",
         kind: "gateway_daily_limit",
-        text: `AI Gateway daily spend limit reached; pausing new launches until ${until.toISOString()}.`,
+        text: `Daily AI Gateway budget reached; pausing new launches until 00:00 UTC (${until.toISOString().slice(0, 10)}).`,
       });
     }
   } else if (await db.pauseFactoryIfRunning()) {
@@ -579,11 +582,17 @@ async function throttleRun(
   }
 
   const channel = run.stage === "discovery" ? "factory-control" : "verification";
+  const reasonText =
+    limit === "daily_spend"
+      ? stillPausedForDay
+        ? "paused for the daily limit; scheduled for tomorrow."
+        : "paused by yesterday's daily limit; queued to retry."
+      : "paused until AI Gateway credits are replenished.";
   await postFactoryMessage({
     channel,
     actor: "orchestrator",
     kind: "run_throttled",
-    text: `[${run.id}] ${label} ${run.stage} on ${run.component_id} throttled by AI Gateway (${limit}); slot preserved for retry after reset.`,
+    text: `[${run.id}] ${label} ${run.stage} on ${run.component_id} ${reasonText}`,
   });
 }
 
