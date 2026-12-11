@@ -45,12 +45,14 @@ function formatRelative(iso: string | null): string {
 
 const STATUS_STYLES: Record<string, { label: string; dot: string; text: string }> = {
   running: { label: "Running", dot: "bg-neon", text: "text-ink" },
+  completing: { label: "Finishing", dot: "bg-neon", text: "text-ink" },
   scanning: { label: "Scanning", dot: "bg-neon", text: "text-ink" },
   verifying: { label: "Verifying", dot: "bg-amber-400", text: "text-ink" },
   completed: { label: "Done", dot: "bg-ink-3", text: "text-ink-2" },
   failed: { label: "Failed", dot: "bg-red-400", text: "text-red-300" },
   cancelled: { label: "Cancelled", dot: "bg-ink-3", text: "text-ink-3" },
   queued: { label: "Queued", dot: "bg-line", text: "text-ink-3" },
+  paused: { label: "Paused", dot: "bg-ink-3", text: "text-ink-3" },
 };
 
 function Status({ value }: { value: string }) {
@@ -89,12 +91,33 @@ function Header({ live }: { live: boolean }) {
   );
 }
 
-function Hero({ settings }: { settings: PublicSettingsRow | undefined }) {
-  const repo = settings?.target_repo ?? "postgres/postgres";
-  const sha = settings?.last_commit_sha?.slice(0, 7) ?? settings?.target_branch ?? "master";
-  const model = settings?.model ?? "gemini-4-neon";
-  const thinking = settings?.thinking_level ?? "high";
+function MetaLine({
+  settings,
+  latestRun,
+}: {
+  settings: PublicSettingsRow;
+  latestRun: PublicRunRow | undefined;
+}) {
+  const parts = [
+    `${settings.target_repo}@${settings.last_commit_sha?.slice(0, 7) ?? settings.target_branch}`,
+    latestRun && `${latestRun.model}, ${latestRun.thinking_level} thinking`,
+    settings.paused && "paused",
+  ].filter(Boolean);
 
+  return (
+    <p className="font-mono text-xs text-ink-3">
+      {parts.join(" · ")} · last tick <RelativeTime iso={settings.last_tick_at} />
+    </p>
+  );
+}
+
+function Hero({
+  settings,
+  latestRun,
+}: {
+  settings: PublicSettingsRow | undefined;
+  latestRun: PublicRunRow | undefined;
+}) {
   return (
     <section className="space-y-5 pt-14 pb-10 sm:pt-20">
       <h1 className="max-w-3xl text-3xl font-semibold tracking-tight text-balance sm:text-4xl">
@@ -109,11 +132,7 @@ function Hero({ settings }: { settings: PublicSettingsRow | undefined }) {
         Findings stay private until a maintainer reviews them and reports them to the PostgreSQL
         Security Team. This page shows counts only.
       </p>
-      <p className="font-mono text-xs text-ink-3">
-        {repo}@{sha} · {model}, {thinking} thinking
-        {settings?.paused ? " · paused" : ""} · last tick{" "}
-        <RelativeTime iso={settings?.last_tick_at ?? null} />
-      </p>
+      {settings && <MetaLine settings={settings} latestRun={latestRun} />}
     </section>
   );
 }
@@ -157,7 +176,7 @@ function Stats({
 
   const completedRuns = components.reduce((sum, c) => sum + Number(c.runs_count || 0), 0);
   const totalSpend = components.reduce((sum, c) => sum + Number(c.total_spend_usd || 0), 0);
-  const activeRuns = runs.filter((r) => r.status === "running").length;
+  const activeRuns = runs.filter((r) => r.status === "running" || r.status === "completing").length;
   const dailySpend = tokens
     .filter((t) => new Date(t.recorded_at).getTime() >= dayStart.getTime())
     .reduce((sum, t) => sum + Number(t.cost_usd || 0), 0);
@@ -176,12 +195,16 @@ function Stats({
       <Stat
         label="AI Gateway spend"
         value={formatUsd(totalSpend)}
-        detail={`${formatUsd(dailySpend)} today of $${Number(settings?.total_budget_usd ?? 48_000).toLocaleString("en-US")}`}
+        detail={
+          settings
+            ? `${formatUsd(dailySpend)} today of $${Number(settings.total_budget_usd).toLocaleString("en-US")}`
+            : `${formatUsd(dailySpend)} today`
+        }
       />
       <Stat
         label="Input tokens / min"
         value={formatCompact(inputTpm)}
-        detail={`limit ${formatCompact(Number(settings?.tpm_input_ceiling ?? 480_000))}`}
+        detail={settings ? `limit ${formatCompact(Number(settings.tpm_input_ceiling))}` : ""}
       />
       <Stat
         label="Subsystems scanned"
@@ -303,7 +326,7 @@ function RunsTable({
 function cleanFeedBody(body: string): string {
   return body
     .replace(/^\[[^\]]+\]\s*/, "")
-    .replace(/\s*\(pgs-[^)]*\)/g, "")
+    .replace(/\s*(?:\(|in sandbox )pgs-[\w-]+\)?/g, "")
     .replace(/\s*@ [0-9a-f]{7,40} using \S+ \(\w+\)/g, "");
 }
 
@@ -369,7 +392,7 @@ function DashboardView({
     <div className="min-h-screen">
       <Header live={live} />
       <main className="mx-auto max-w-6xl px-5 sm:px-8">
-        <Hero settings={settings} />
+        <Hero settings={settings} latestRun={runs[0]} />
         <Stats settings={settings} components={components} runs={runs} ledger={ledger} tokens={tokens} />
         <div className="mt-14 space-y-14">
           <ComponentsTable components={components} />

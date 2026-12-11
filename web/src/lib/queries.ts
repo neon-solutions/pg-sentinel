@@ -8,8 +8,6 @@ export interface PublicSettingsRow {
   target_repo: string;
   target_branch: string;
   last_commit_sha: string | null;
-  model: string;
-  thinking_level: string;
   daily_budget_usd: number;
   total_budget_usd: number;
   tpm_input_ceiling: number;
@@ -34,7 +32,7 @@ export interface PublicRunRow {
   stage: "discovery" | "verification";
   engine: "deepsec" | "pi";
   verifier_slot: number | null;
-  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  status: "queued" | "running" | "completing" | "completed" | "failed" | "cancelled";
   model: string;
   thinking_level: string;
   commit_sha: string;
@@ -97,7 +95,6 @@ export interface InitialDashboardData {
 // security_reports) are never referenced anywhere in the web application.
 const SQL_SETTINGS = `
   SELECT id, paused, target_repo, target_branch, last_commit_sha,
-         model, thinking_level,
          daily_budget_usd::float8 AS daily_budget_usd,
          total_budget_usd::float8 AS total_budget_usd,
          tpm_input_ceiling, last_tick_at::text AS last_tick_at
