@@ -113,7 +113,6 @@ CREATE TABLE IF NOT EXISTS findings (
 -- Public disclosure-safe projection: holds ONLY counts/status metadata (zero paths, titles, or descriptions).
 CREATE TABLE IF NOT EXISTS public_findings_ledger (
   id text PRIMARY KEY,
-  component_id text NOT NULL REFERENCES pg_components(id),
   severity text NOT NULL,
   status text NOT NULL,
   quorum_confirmed integer NOT NULL DEFAULT 0,
@@ -190,6 +189,13 @@ ALTER TABLE public_findings_ledger ADD COLUMN IF NOT EXISTS model text;
 -- Overlapping ticks can pick the same pending model; the second insert fails instead of launching a duplicate.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_runs_active_discovery ON audit_runs (component_id, model)
   WHERE stage = 'discovery' AND status IN ('running', 'completing');
+
+-- Public data never ties a candidate to a subsystem before disclosure.
+ALTER TABLE public_findings_ledger DROP COLUMN IF EXISTS component_id;
+DELETE FROM factory_feed WHERE channel = '#verification' OR (kind = 'run_failed' AND body LIKE '%Verification slot%');
+UPDATE factory_feed
+SET body = regexp_replace(body, ': [0-9]+ major[+] queued for 4-agent verification, [0-9]+ medium logged, [0-9]+ below-medium discarded[.]', '.')
+WHERE kind = 'discovery_completed' AND body LIKE '%major+ queued%';
 `;
 
 export async function ensureSchema(): Promise<void> {
@@ -737,10 +743,10 @@ export async function recordDiscoveryFinding(input: {
 
   // Mirror ONLY non-sensitive count/status metadata into the public disclosure-safe table.
   await pool.query(
-    `INSERT INTO public_findings_ledger (id, component_id, model, severity, status)
-     VALUES ($1, $2, $3, $4, $5)
+    `INSERT INTO public_findings_ledger (id, model, severity, status)
+     VALUES ($1, $2, $3, $4)
      ON CONFLICT (id) DO NOTHING`,
-    [id, input.componentId, input.model, input.severity, input.status],
+    [id, input.model, input.severity, input.status],
   );
   return { id, inserted: true };
 }
@@ -964,6 +970,10 @@ export async function appendPublicFeed(input: {
   );
 }
 
+// Public counts include only candidates found before the current UTC day, so a new candidate can't be
+// matched to the discovery run that just finished on one subsystem.
+const PUBLIC_FINDINGS_AS_OF_TODAY = "created_at < date_trunc('day', now())";
+
 export async function getPublicSummary(): Promise<{
   settings: {
     paused: boolean;
@@ -980,10 +990,8 @@ export async function getPublicSummary(): Promise<{
   };
   budget: Awaited<ReturnType<typeof getBudgetMetrics>>;
   counts: {
-    totalRuns: number;
     runningRuns: number;
     discoveryRuns: number;
-    verificationRuns: number;
     confirmedReports: number;
     verifyingCandidates: number;
     mediumLogged: number;
@@ -995,20 +1003,18 @@ export async function getPublicSummary(): Promise<{
   const [settings, budget, runAgg, findingAgg] = await Promise.all([
     getSettings(),
     getBudgetMetrics(),
+    // Live verification activity right after a discovery run would point at that run's subsystem.
     pool.query<{
-      total: string;
       running: string;
       discovery: string;
-      verification: string;
       discarded: string;
     }>(`
       SELECT
-        COUNT(*) AS total,
         COUNT(*) FILTER (WHERE status IN ('running', 'completing')) AS running,
-        COUNT(*) FILTER (WHERE stage = 'discovery') AS discovery,
-        COUNT(*) FILTER (WHERE stage = 'verification') AS verification,
+        COUNT(*) AS discovery,
         COALESCE(SUM(findings_discarded_count), 0) AS discarded
       FROM audit_runs
+      WHERE stage = 'discovery'
     `),
     pool.query<{
       confirmed: string;
@@ -1022,6 +1028,7 @@ export async function getPublicSummary(): Promise<{
         COUNT(*) FILTER (WHERE status = 'logged_medium') AS medium_logged,
         COUNT(*) FILTER (WHERE status IN ('rejected', 'needs_triage')) AS rejected
       FROM public_findings_ledger
+      WHERE ${PUBLIC_FINDINGS_AS_OF_TODAY}
     `),
   ]);
 
@@ -1044,10 +1051,8 @@ export async function getPublicSummary(): Promise<{
     },
     budget,
     counts: {
-      totalRuns: Number(r.total),
       runningRuns: Number(r.running),
       discoveryRuns: Number(r.discovery),
-      verificationRuns: Number(r.verification),
       confirmedReports: Number(f.confirmed),
       verifyingCandidates: Number(f.verifying),
       mediumLogged: Number(f.medium_logged),

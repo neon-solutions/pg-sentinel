@@ -28,7 +28,7 @@ An open-source, autonomous security audit factory for `postgres/postgres` (`mast
 
 `pg-sentinel` performs defensive static source-code analysis only. It does not generate exploit scripts, weaponized payloads, or crash proofs-of-concept.
 
-The public dashboard and `/api/public-summary` endpoint expose aggregate counts and sanitized operational telemetry only. Vulnerability titles, file paths, call chains, verification reasoning, and final reports live exclusively in private Postgres tables accessible only through the authenticated `/mcp` endpoint (`list_reports`, `get_report`) for human review and responsible coordination with the PostgreSQL Security Team (`security@postgresql.org`).
+The public dashboard and `/api/public-summary` endpoint expose aggregate counts and sanitized operational telemetry only. They never say which subsystem a candidate is in: they show which subsystem each model is scanning and what it costs, plus counts of the candidates found before the current UTC day. Vulnerability titles, file paths, call chains, verification reasoning, and final reports live exclusively in private Postgres tables accessible only through the authenticated `/mcp` endpoint (`list_reports`, `get_report`) for human review and responsible coordination with the PostgreSQL Security Team (`security@postgresql.org`).
 
 ## Operator MCP interface
 
