@@ -92,7 +92,7 @@ describe("readPiRun", () => {
 
     const prose = assistantEnd({ stopReason: "stop", content: [{ type: "text", text: "No issues found." }] });
     const noJson = readPiRun(summarize(eventsFile("prose.jsonl", [prose])), outputSchema);
-    expect(!noJson.ok && noJson.error).toMatch(/^pi's final message contains no parsable JSON object/);
+    expect(!noJson.ok && noJson.error).toMatch(/^pi's final message contains no parsable JSON object; it ends with: No issues found\.$/);
 
     const wrong = assistantEnd({ stopReason: "stop", content: [{ type: "text", text: '{"findings":"none"}' }] });
     const wrongShape = readPiRun(summarize(eventsFile("wrong.jsonl", [wrong])), outputSchema);

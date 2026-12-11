@@ -19,6 +19,7 @@ import { NO_USAGE, readPiRun, type PiUsage } from "./pi-run.ts";
 import * as sandbox from "./sandbox.ts";
 
 const MAX_RUN_ATTEMPTS = 3;
+const COMPLETING_GRACE_MS = 5 * 60_000;
 
 const discoveryOutputSchema = z.object({
   findings: z
@@ -349,8 +350,12 @@ async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
   }
   if (!timedOut) return;
 
-  // A run still "completing" this late lost its worker mid-processing.
-  if (run.status === "running" && !(await db.claimRunForCompletion(run.id))) return;
+  if (run.status === "running") {
+    if (!(await db.claimRunForCompletion(run.id))) return;
+  } else if (Date.now() - run.created_at.getTime() <= timeoutMs + COMPLETING_GRACE_MS) {
+    // Results picked up after the timeout are still being processed by another tick.
+    return;
+  }
   try {
     await failRun(run, `Run timed out after ${Math.round(timeoutMs / 60_000)}m.${pollError}`, NO_USAGE);
   } finally {

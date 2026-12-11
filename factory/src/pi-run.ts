@@ -121,7 +121,7 @@ function parseTrailingJsonObject(text: string): unknown {
     try {
       return JSON.parse(text.slice(start, end + 1));
     } catch {
-      continue;
+      // This brace starts prose, not the object.
     }
   }
   return undefined;
@@ -160,7 +160,7 @@ export function readPiRun<T>(resultJson: string, outputSchema: z.ZodType<T>): Pi
 
   const json = parseTrailingJsonObject(summary.finalText);
   if (json === undefined) {
-    return fail(`pi's final message contains no parsable JSON object: ${summary.finalText.slice(0, 500)}`);
+    return fail(`pi's final message contains no parsable JSON object; it ends with: ${summary.finalText.slice(-500)}`);
   }
   const parsed = outputSchema.safeParse(json);
   if (!parsed.success) {
