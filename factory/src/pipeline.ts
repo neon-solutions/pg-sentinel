@@ -388,6 +388,9 @@ async function processFinishedExploit(
 
   await db.addComponentSpend(run.component_id, costUsd, { completedRun: true });
 
+  const finding = await db.getFindingById(run.finding_id);
+  if (!finding) throw new Error(`Exploitation run ${run.id} references missing finding ${run.finding_id}`);
+
   await postFactoryMessage({
     channel: "verification",
     actor: "pi-exploiter",
@@ -395,8 +398,6 @@ async function processFinishedExploit(
     text: `[${run.id}] Exploit slot ${run.verifier_slot}/4 (${label}) on ${run.component_id}: ${parsed.outcome}.`,
   });
 
-  const finding = await db.getFindingById(run.finding_id);
-  if (!finding) throw new Error(`Exploitation run ${run.id} references missing finding ${run.finding_id}`);
   await settleExploitation(finding);
 }
 

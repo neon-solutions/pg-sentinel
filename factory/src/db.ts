@@ -854,6 +854,7 @@ export async function nextPendingExploitSlot(): Promise<
        ORDER BY f.updated_at ASC
        LIMIT 1
      )
+       AND status = 'confirmed_report'
      RETURNING *`,
   );
   const finding = fresh[0];
