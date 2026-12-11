@@ -352,11 +352,11 @@ async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
     } else if (run.stage === "discovery") {
       const outcome = readPiRun(poll.resultJson, discoveryOutputSchema);
       if (outcome.ok) await processFinishedDiscovery(run, outcome.output, outcome.usage);
-      else failure = outcome;
+      else failure = { ...outcome, error: `${outcome.error}\n${poll.logTail}` };
     } else {
       const outcome = readPiRun(poll.resultJson, verificationOutputSchema);
       if (outcome.ok) await processFinishedVerification(run, outcome.output, outcome.usage);
-      else failure = outcome;
+      else failure = { ...outcome, error: `${outcome.error}\n${poll.logTail}` };
     }
   } catch (error) {
     failure = { error: error instanceof Error ? error.message : String(error), usage: NO_USAGE };
