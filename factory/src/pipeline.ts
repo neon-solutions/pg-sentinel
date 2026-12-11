@@ -259,6 +259,7 @@ async function processFinishedVerification(
   await db.setComponentStatus(run.component_id, stillVerifying ? "verifying" : "completed", {
     spendDeltaUsd: costUsd,
     incrementRuns: true,
+    unlessScanning: true,
   });
   if (!stillVerifying) return;
 
@@ -318,7 +319,7 @@ async function processFinishedVerification(
       });
     }
 
-    await db.setComponentStatus(run.component_id, "completed");
+    await db.setComponentStatus(run.component_id, "completed", { unlessScanning: true });
   }
 }
 
@@ -329,22 +330,35 @@ function sandboxShape(run: db.AuditRunRow): SandboxShape {
 async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
   // The sandbox starts after the run row, so polling stops before its session expires.
   const timeoutMs = sandboxShape(run).timeoutMs;
-  if (Date.now() - run.created_at.getTime() > timeoutMs) {
-    // A run still "completing" this late lost its worker mid-processing.
-    if (run.status === "running" && !(await db.claimRunForCompletion(run.id))) return;
+  const timedOut = Date.now() - run.created_at.getTime() > timeoutMs;
+
+  let pollError = "";
+  if (run.status === "running" && run.sandbox_id) {
+    let poll: sandbox.SandboxPollResult | undefined;
     try {
-      await failRun(run, `Run timed out after ${Math.round(timeoutMs / 60_000)}m.`, NO_USAGE);
-    } finally {
-      await stopAndSettleSandbox(run);
+      poll = await sandbox.pollSandbox(run.sandbox_id);
+    } catch (error) {
+      // An expired sandbox can no longer be polled; the timeout below still fails the run.
+      if (!timedOut) throw error;
+      pollError = ` Last poll failed: ${error instanceof Error ? error.message : String(error)}`;
     }
-    return;
+    if (poll?.done) {
+      if (await db.claimRunForCompletion(run.id)) await completeRun(run, poll);
+      return;
+    }
   }
+  if (!timedOut) return;
 
-  if (run.status !== "running" || !run.sandbox_id) return;
-  const poll = await sandbox.pollSandbox(run.sandbox_id);
-  if (!poll.done) return;
-  if (!(await db.claimRunForCompletion(run.id))) return;
+  // A run still "completing" this late lost its worker mid-processing.
+  if (run.status === "running" && !(await db.claimRunForCompletion(run.id))) return;
+  try {
+    await failRun(run, `Run timed out after ${Math.round(timeoutMs / 60_000)}m.${pollError}`, NO_USAGE);
+  } finally {
+    await stopAndSettleSandbox(run);
+  }
+}
 
+async function completeRun(run: db.AuditRunRow, poll: sandbox.SandboxPollResult): Promise<void> {
   let failure: { error: string; usage: PiUsage } | undefined;
   try {
     if (poll.exitCode !== 0 || !poll.resultJson) {
@@ -405,14 +419,14 @@ async function failRun(run: db.AuditRunRow, error: string, usage: PiUsage): Prom
   if (!finding) throw new Error(`Verification run ${run.id} references missing finding ${run.finding_id}`);
   // A sibling slot already sent this candidate to triage.
   if (finding.status !== "verifying") {
-    await db.setComponentStatus(run.component_id, "completed", { spendDeltaUsd: costUsd });
+    await db.setComponentStatus(run.component_id, "completed", { spendDeltaUsd: costUsd, unlessScanning: true });
     return;
   }
-  await db.setComponentStatus(run.component_id, "verifying", { spendDeltaUsd: costUsd });
+  await db.setComponentStatus(run.component_id, "verifying", { spendDeltaUsd: costUsd, unlessScanning: true });
   const failures = await db.countFailedVerificationRuns(run.finding_id, run.verifier_slot);
   if (failures >= MAX_RUN_ATTEMPTS) {
     await db.finalizeFindingStatus(run.finding_id, "needs_triage", finding.severity);
-    await db.setComponentStatus(run.component_id, "completed");
+    await db.setComponentStatus(run.component_id, "completed", { unlessScanning: true });
   }
   await postFactoryMessage({
     channel: "factory-control",

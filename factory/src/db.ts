@@ -371,12 +371,19 @@ export async function pickNextComponentForScan(commitSha: string): Promise<Compo
 export async function setComponentStatus(
   componentId: string,
   status: string,
-  opts: { commitSha?: string; scanned?: boolean; spendDeltaUsd?: number; incrementRuns?: boolean } = {},
+  opts: {
+    commitSha?: string;
+    scanned?: boolean;
+    spendDeltaUsd?: number;
+    incrementRuns?: boolean;
+    // Verification results arrive after a newer discovery may have started on the component.
+    unlessScanning?: boolean;
+  } = {},
 ): Promise<void> {
   await ensureSchema();
   await getPool().query(
     `UPDATE pg_components
-     SET status = $2,
+     SET status = CASE WHEN $7 AND status = 'scanning' THEN status ELSE $2 END,
          last_commit_sha = COALESCE($3, last_commit_sha),
          last_scanned_at = CASE WHEN $4 THEN now() ELSE last_scanned_at END,
          spend_usd = spend_usd + $5,
@@ -390,6 +397,7 @@ export async function setComponentStatus(
       opts.scanned ?? false,
       opts.spendDeltaUsd ?? 0,
       opts.incrementRuns ?? false,
+      opts.unlessScanning ?? false,
     ],
   );
 }
