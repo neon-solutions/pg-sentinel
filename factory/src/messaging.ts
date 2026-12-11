@@ -12,7 +12,7 @@ export type FactoryChannelName =
 
 export type FactoryActorName =
   | "orchestrator"
-  | "deepsec-runner"
+  | "pi-auditor"
   | "pi-verifier"
   | "reviewer";
 
@@ -87,7 +87,7 @@ async function initMessaging(): Promise<MessagingContext> {
 
   const actors: Record<FactoryActorName, string> = {
     orchestrator: await ensureActor("orchestrator", "app", "pg-sentinel Orchestrator"),
-    "deepsec-runner": await ensureActor("deepsec-runner", "agent", "Deepsec Scanner Agent"),
+    "pi-auditor": await ensureActor("pi-auditor", "agent", "Pi Discovery Agent"),
     "pi-verifier": await ensureActor("pi-verifier", "agent", "Pi Verification Agent"),
     reviewer: await ensureActor("reviewer", "human", "Security Reviewer"),
   };

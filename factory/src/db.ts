@@ -480,6 +480,26 @@ export async function claimRunForCompletion(runId: string): Promise<boolean> {
   return rows.length === 1;
 }
 
+export async function countFailedDiscoveryRuns(componentId: string, commitSha: string): Promise<number> {
+  await ensureSchema();
+  const { rows } = await getPool().query<{ n: string }>(
+    `SELECT COUNT(*) AS n FROM audit_runs
+     WHERE component_id = $1 AND commit_sha = $2 AND stage = 'discovery' AND status = 'failed'`,
+    [componentId, commitSha],
+  );
+  return Number(rows[0]!.n);
+}
+
+export async function countFailedVerificationRuns(findingId: string, slot: number): Promise<number> {
+  await ensureSchema();
+  const { rows } = await getPool().query<{ n: string }>(
+    `SELECT COUNT(*) AS n FROM audit_runs
+     WHERE finding_id = $1 AND verifier_slot = $2 AND stage = 'verification' AND status = 'failed'`,
+    [findingId, slot],
+  );
+  return Number(rows[0]!.n);
+}
+
 export async function finishRun(input: {
   runId: string;
   status: "completed" | "failed";
@@ -650,7 +670,7 @@ export async function recordDiscoveryFinding(input: {
 }
 
 export async function nextPendingVerificationSlot(): Promise<
-  { finding: FindingRow; slot: 1 | 2 | 3 | 4; engine: "deepsec" | "pi" } | undefined
+  { finding: FindingRow; slot: 1 | 2 | 3 | 4 } | undefined
 > {
   await ensureSchema();
   const pool = getPool();
@@ -664,16 +684,8 @@ export async function nextPendingVerificationSlot(): Promise<
       [finding.id],
     );
     const taken = new Set(existing.map((r) => r.verifier_slot));
-    const slots: Array<{ slot: 1 | 2 | 3 | 4; engine: "deepsec" | "pi" }> = [
-      { slot: 1, engine: "deepsec" },
-      { slot: 2, engine: "deepsec" },
-      { slot: 3, engine: "pi" },
-      { slot: 4, engine: "pi" },
-    ];
-    for (const candidate of slots) {
-      if (!taken.has(candidate.slot)) {
-        return { finding, slot: candidate.slot, engine: candidate.engine };
-      }
+    for (const slot of [1, 2, 3, 4] as const) {
+      if (!taken.has(slot)) return { finding, slot };
     }
   }
   return undefined;

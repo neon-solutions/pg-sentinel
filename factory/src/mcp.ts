@@ -63,7 +63,7 @@ function buildServer(): McpServer {
   mcp.registerTool(
     "trigger_component",
     {
-      description: "Manually start a Stage 1 deepsec discovery scan on a specific Postgres component.",
+      description: "Manually start a Stage 1 discovery scan on a specific Postgres component.",
       inputSchema: z.object({ componentId: z.string().min(1) }),
     },
     async ({ componentId }) => json(await triggerComponentScan(componentId)),
