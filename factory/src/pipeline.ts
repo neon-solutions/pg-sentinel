@@ -390,15 +390,14 @@ async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
   }
 }
 
-// Lowers the run's launch reservation to its wall time once the sandbox is confirmed
-// stopped. If the stop fails, the full-timeout reservation stays.
+// An unconfirmed stop keeps the full reservation; the sandbox may run to its timeout.
 async function stopAndSettleSandbox(run: db.AuditRunRow): Promise<void> {
   if (!run.sandbox_id) return;
   if (!(await sandbox.stopSandbox(run.sandbox_id))) return;
   const shape = run.stage === "discovery" ? sandbox.DISCOVERY_SANDBOX : sandbox.VERIFICATION_SANDBOX;
   // Memory bills in 1-minute increments; the extra minute covers rounding and teardown.
   const billedMs = Math.min(shape.timeoutMs, Date.now() - run.created_at.getTime() + 60_000);
-  await db.settleSandboxCost(run.id, sandboxCostCeilingUsd({ vcpus: shape.vcpus, timeoutMs: billedMs }));
+  await db.settleSandboxCost(run.id, sandboxCostCeilingUsd({ vcpus: shape.vcpus, durationMs: billedMs }));
 }
 
 async function evaluateCurrentLaunchGate(
@@ -450,7 +449,10 @@ async function launchDiscovery(componentId: string): Promise<db.AuditRunRow> {
     thinkingLevel: env.AI_THINKING_LEVEL,
     commitSha,
     summary: `Deepsec discovery scan queued on ${component.name} (${commitSha.slice(0, 10)}).`,
-    sandboxCostCeilingUsd: sandboxCostCeilingUsd(sandbox.DISCOVERY_SANDBOX),
+    sandboxCostCeilingUsd: sandboxCostCeilingUsd({
+      vcpus: sandbox.DISCOVERY_SANDBOX.vcpus,
+      durationMs: sandbox.DISCOVERY_SANDBOX.timeoutMs,
+    }),
   });
 
   await db.setComponentStatus(component.id, "scanning");
@@ -538,7 +540,10 @@ export async function tick(): Promise<{
         thinkingLevel: env.AI_THINKING_LEVEL,
         commitSha: nextVerify.finding.commit_sha,
         summary: `Verification slot ${nextVerify.slot}/4 (${nextVerify.engine}) launched for ${nextVerify.finding.component_id}.`,
-        sandboxCostCeilingUsd: sandboxCostCeilingUsd(sandbox.VERIFICATION_SANDBOX),
+        sandboxCostCeilingUsd: sandboxCostCeilingUsd({
+          vcpus: sandbox.VERIFICATION_SANDBOX.vcpus,
+          durationMs: sandbox.VERIFICATION_SANDBOX.timeoutMs,
+        }),
       });
       try {
         const sandboxId = await sandbox.startVerificationSandbox({

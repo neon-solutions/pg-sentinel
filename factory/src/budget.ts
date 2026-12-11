@@ -35,7 +35,6 @@ export const VERCEL_SANDBOX_PRICING = {
   dataTransferPerGbUsd: 0.15,
 } as const;
 
-// Billed outbound transfer has been under 1 MB per run; 0.1 GB keeps the ceiling an upper bound.
 const DATA_TRANSFER_ALLOWANCE_GB = 0.1;
 
 export const VERCEL_BUDGET_STOP_RATIO = 0.9;
@@ -45,14 +44,13 @@ export interface SandboxShape {
   readonly timeoutMs: number;
 }
 
-// Worst case for one sandbox: 100% CPU on every vCPU for the full timeout. Billed spend
-// stays below this because the sandbox cannot outlive its timeout and mostly waits on the model.
-export function sandboxCostCeilingUsd(shape: SandboxShape): number {
+// Worst case for one sandbox: 100% CPU on every vCPU for the whole duration.
+export function sandboxCostCeilingUsd(input: { vcpus: number; durationMs: number }): number {
   const p = VERCEL_SANDBOX_PRICING;
-  const hours = shape.timeoutMs / 3_600_000;
+  const hours = input.durationMs / 3_600_000;
   const perVcpuHour = p.activeCpuPerVcpuHourUsd + p.memoryGbPerVcpu * p.memoryPerGbHourUsd;
   const cost =
-    hours * shape.vcpus * perVcpuHour +
+    hours * input.vcpus * perVcpuHour +
     p.creationUsd +
     DATA_TRANSFER_ALLOWANCE_GB * p.dataTransferPerGbUsd;
   return Math.ceil(cost * 10_000) / 10_000;
