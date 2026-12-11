@@ -7,7 +7,7 @@ import type {
   InitialDashboardData,
   PublicComponentRow,
   PublicFeedRow,
-  PublicLedgerRow,
+  PublicFindingCountsRow,
   PublicModelRow,
   PublicRunRow,
   PublicSettingsRow,
@@ -48,7 +48,6 @@ const STATUS_STYLES: Record<string, { label: string; dot: string; text: string }
   running: { label: "Running", dot: "bg-neon", text: "text-ink" },
   completing: { label: "Finishing", dot: "bg-neon", text: "text-ink" },
   scanning: { label: "Scanning", dot: "bg-neon", text: "text-ink" },
-  verifying: { label: "Verifying", dot: "bg-amber-400", text: "text-ink" },
   completed: { label: "Done", dot: "bg-ink-3", text: "text-ink-2" },
   failed: { label: "Failed", dot: "bg-red-400", text: "text-red-300" },
   cancelled: { label: "Cancelled", dot: "bg-ink-3", text: "text-ink-3" },
@@ -172,23 +171,21 @@ function Stat({
 function Stats({
   settings,
   components,
-  runs,
-  ledger,
+  findingCounts,
   tokens,
 }: {
   settings: PublicSettingsRow | undefined;
   components: readonly PublicComponentRow[];
-  runs: readonly PublicRunRow[];
-  ledger: readonly PublicLedgerRow[];
+  findingCounts: PublicFindingCountsRow | undefined;
   tokens: readonly PublicTokenBucketRow[];
 }) {
   const now = Date.now();
   const dayStart = new Date();
   dayStart.setUTCHours(0, 0, 0, 0);
 
-  const completedRuns = components.reduce((sum, c) => sum + Number(c.runs_count || 0), 0);
-  const totalSpend = components.reduce((sum, c) => sum + Number(c.total_spend_usd || 0), 0);
-  const activeRuns = runs.filter((r) => r.status === "running" || r.status === "completing").length;
+  const completedRuns = settings?.completed_runs ?? 0;
+  const totalSpend = Number(settings?.total_spend_usd || 0);
+  const activeRuns = settings?.active_runs ?? 0;
   const dailySpend = tokens
     .filter((t) => new Date(t.recorded_at).getTime() >= dayStart.getTime())
     .reduce((sum, t) => sum + Number(t.cost_usd || 0), 0);
@@ -196,10 +193,10 @@ function Stats({
     .filter((t) => now - new Date(t.recorded_at).getTime() <= 60_000)
     .reduce((sum, t) => sum + Number(t.input_tokens || 0), 0);
   const scanned = components.filter((c) => c.last_scanned_at).length;
-  const inProgress = components.filter((c) => c.status === "scanning" || c.status === "verifying").length;
-  const confirmed = ledger.filter((f) => f.status === "confirmed_report").length;
-  const verifying = ledger.filter((f) => f.status === "verifying").length;
-  const medium = ledger.filter((f) => f.status === "logged_medium").length;
+  const inProgress = components.filter((c) => c.status === "scanning").length;
+  const confirmed = findingCounts?.confirmed ?? 0;
+  const verifying = findingCounts?.verifying ?? 0;
+  const medium = findingCounts?.medium ?? 0;
 
   return (
     <section className="grid grid-cols-2 gap-px border-y border-line bg-line lg:grid-cols-5">
@@ -352,7 +349,6 @@ function RunsTable({
             <tr>
               <th className={TH}>Subsystem</th>
               <th className={TH}>Model</th>
-              <th className={`${TH} hidden xl:table-cell`}>Stage</th>
               <th className={`${TH} w-24 sm:w-28`}>Status</th>
               <th className={`${TH} hidden w-20 text-right sm:table-cell`}>Tokens</th>
               <th className={`${TH} w-20 text-right`}>Started</th>
@@ -363,9 +359,6 @@ function RunsTable({
               <tr key={run.id}>
                 <td className={`${TD} pr-4`}>{componentNames.get(run.component_id) ?? run.component_id}</td>
                 <td className={`${TD} whitespace-nowrap pr-4 text-ink-2`}>{modelLabels.get(run.model) ?? run.model}</td>
-                <td className={`${TD} hidden pr-4 text-ink-2 xl:table-cell`}>
-                  {run.stage === "discovery" ? "Discovery" : `Verification ${run.verifier_slot}/4`}
-                </td>
                 <td className={TD}>
                   <Status value={run.status} />
                 </td>
@@ -436,7 +429,7 @@ function DashboardView({
   components,
   models,
   runs,
-  ledger,
+  findingCounts,
   tokens,
   feed,
   live,
@@ -445,7 +438,7 @@ function DashboardView({
   components: readonly PublicComponentRow[];
   models: readonly PublicModelRow[];
   runs: readonly PublicRunRow[];
-  ledger: readonly PublicLedgerRow[];
+  findingCounts: PublicFindingCountsRow | undefined;
   tokens: readonly PublicTokenBucketRow[];
   feed: readonly PublicFeedRow[];
   live: boolean;
@@ -458,7 +451,7 @@ function DashboardView({
       <Header live={live} />
       <main className="mx-auto max-w-6xl px-5 sm:px-8">
         <Hero settings={settings} latestRun={runs[0]} models={models} />
-        <Stats settings={settings} components={components} runs={runs} ledger={ledger} tokens={tokens} />
+        <Stats settings={settings} components={components} findingCounts={findingCounts} tokens={tokens} />
         <div className="mt-14 space-y-14">
           <ModelsTable models={models} />
           <ComponentsTable components={components} />
@@ -511,8 +504,8 @@ function LiveDashboardInner({
   const runsQuery = useLiveQuery(sealed.runs, {
     refreshQuery: refreshKey("runs"),
   });
-  const ledgerQuery = useLiveQuery(sealed.ledger, {
-    refreshQuery: refreshKey("ledger"),
+  const findingCountsQuery = useLiveQuery(sealed.findingCounts, {
+    refreshQuery: refreshKey("findingCounts"),
   });
   const tokensQuery = useLiveQuery(sealed.tokens, {
     refreshQuery: refreshKey("tokens"),
@@ -527,7 +520,7 @@ function LiveDashboardInner({
       components={componentsQuery.data ?? initial.components}
       models={modelsQuery.data ?? initial.models}
       runs={runsQuery.data ?? initial.runs}
-      ledger={ledgerQuery.data ?? initial.ledger}
+      findingCounts={(findingCountsQuery.data ?? initial.findingCounts)[0]}
       tokens={tokensQuery.data ?? initial.tokens}
       feed={feedQuery.data ?? initial.feed}
       live={runsQuery.status === "live" || componentsQuery.status === "live"}
@@ -548,7 +541,7 @@ export function RealtimeDashboard({ realtimeUrl, sealed, initial }: Props) {
         components={initial.components}
         models={initial.models}
         runs={initial.runs}
-        ledger={initial.ledger}
+        findingCounts={initial.findingCounts[0]}
         tokens={initial.tokens}
         feed={initial.feed}
         live={false}

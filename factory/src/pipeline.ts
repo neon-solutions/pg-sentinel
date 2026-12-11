@@ -226,6 +226,7 @@ async function processFinishedDiscovery(
     actor: "pi-auditor",
     kind: "discovery_completed",
     text: `[${run.id}] ${sanitizedSummary} Spend: $${costUsd.toFixed(4)}.`,
+    publicFeedText: `[${run.id}] ${label} finished discovery on ${run.component_id}. Spend: $${costUsd.toFixed(4)}.`,
   });
   await settleScan(run.component_id);
 }
@@ -452,7 +453,7 @@ async function failRun(run: db.AuditRunRow, error: string, usage: PiUsage): Prom
     await db.refreshComponentStatus(run.component_id);
   }
   await postFactoryMessage({
-    channel: "factory-control",
+    channel: "verification",
     actor: "orchestrator",
     kind: "run_failed",
     text: exhausted

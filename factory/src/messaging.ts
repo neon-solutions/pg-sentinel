@@ -159,8 +159,8 @@ export async function postFactoryMessage(input: {
 
   const messageId = "messageId" in result ? result.messageId : undefined;
 
-  // NEVER mirror private #escalations messages into the public Realtime feed.
-  if (input.channel !== "escalations") {
+  // Verification messages name the subsystem a candidate is in, so only scan and control events go public.
+  if (input.channel !== "escalations" && input.channel !== "verification") {
     await appendPublicFeed({
       channel: `#${input.channel}`,
       actor: input.actor,

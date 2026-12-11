@@ -12,6 +12,9 @@ export interface PublicSettingsRow {
   total_budget_usd: number;
   tpm_input_ceiling: number;
   last_tick_at: string | null;
+  total_spend_usd: number;
+  completed_runs: number;
+  active_runs: number;
 }
 
 export interface PublicComponentRow {
@@ -29,9 +32,7 @@ export interface PublicComponentRow {
 export interface PublicRunRow {
   id: string;
   component_id: string;
-  stage: "discovery" | "verification";
   engine: "deepsec" | "pi";
-  verifier_slot: number | null;
   status: "queued" | "running" | "completing" | "completed" | "failed" | "cancelled";
   model: string;
   thinking_level: string;
@@ -39,22 +40,15 @@ export interface PublicRunRow {
   input_tokens: number;
   output_tokens: number;
   cost_usd: number;
-  findings_major_count: number;
-  findings_medium_count: number;
-  findings_discarded_count: number;
-  summary: string | null;
   created_at: string;
   finished_at: string | null;
 }
 
-export interface PublicLedgerRow {
-  id: string;
-  component_id: string;
-  model: string | null;
-  severity: string;
-  status: string;
-  created_at: string;
-  updated_at: string;
+export interface PublicFindingCountsRow {
+  id: number;
+  confirmed: number;
+  verifying: number;
+  medium: number;
 }
 
 export interface PublicModelRow {
@@ -92,7 +86,7 @@ export interface SealedDashboardQueries {
   components: SealedLiveQuery<PublicComponentRow>;
   models: SealedLiveQuery<PublicModelRow>;
   runs: SealedLiveQuery<PublicRunRow>;
-  ledger: SealedLiveQuery<PublicLedgerRow>;
+  findingCounts: SealedLiveQuery<PublicFindingCountsRow>;
   tokens: SealedLiveQuery<PublicTokenBucketRow>;
   feed: SealedLiveQuery<PublicFeedRow>;
 }
@@ -102,28 +96,59 @@ export interface InitialDashboardData {
   components: PublicComponentRow[];
   models: PublicModelRow[];
   runs: PublicRunRow[];
-  ledger: PublicLedgerRow[];
+  findingCounts: PublicFindingCountsRow[];
   tokens: PublicTokenBucketRow[];
   feed: PublicFeedRow[];
 }
 
 // Disclosure-safe SQL queries ONLY. Private tables (findings, verification_votes,
 // security_reports) are never referenced anywhere in the web application.
+//
+// Run-level data covers discovery only, because a verification run follows a candidate. Finding counts
+// include only candidates found before the current UTC day, so a count can't move when a discovery run
+// finishes. Realtime rejects now() in live queries, so the day start is a parameter, renewed on every reseal.
+const PUBLIC_FINDINGS_AS_OF_TODAY = "created_at < $1::timestamptz";
+
+function startOfUtcDay(): string {
+  const day = new Date();
+  day.setUTCHours(0, 0, 0, 0);
+  return day.toISOString();
+}
+
 const SQL_SETTINGS = `
-  SELECT id, paused, target_repo, target_branch, last_commit_sha,
-         daily_budget_usd::float8 AS daily_budget_usd,
-         total_budget_usd::float8 AS total_budget_usd,
-         tpm_input_ceiling, last_tick_at::text AS last_tick_at
-  FROM factory_settings
-  WHERE id = 1
+  SELECT s.id, s.paused, s.target_repo, s.target_branch, s.last_commit_sha,
+         s.daily_budget_usd::float8 AS daily_budget_usd,
+         s.total_budget_usd::float8 AS total_budget_usd,
+         s.tpm_input_ceiling, s.last_tick_at::text AS last_tick_at,
+         a.total_spend_usd::float8 AS total_spend_usd,
+         a.completed_runs::int AS completed_runs,
+         a.active_runs::int AS active_runs
+  FROM factory_settings s
+  CROSS JOIN (
+    SELECT COALESCE(SUM(cost_usd), 0) AS total_spend_usd,
+           COUNT(*) FILTER (WHERE stage = 'discovery' AND status = 'completed') AS completed_runs,
+           COUNT(*) FILTER (WHERE stage = 'discovery' AND status IN ('running', 'completing')) AS active_runs
+    FROM audit_runs
+  ) a
+  WHERE s.id = 1
 `;
 
 const SQL_COMPONENTS = `
-  SELECT id, name, priority, trust_boundary, status, last_commit_sha,
-         last_scanned_at::text AS last_scanned_at,
-         runs_count, spend_usd::float8 AS total_spend_usd
-  FROM pg_components
-  ORDER BY priority ASC, id ASC
+  SELECT c.id, c.name, c.priority, c.trust_boundary,
+         CASE WHEN c.status = 'verifying' THEN 'completed' ELSE c.status END AS status,
+         c.last_commit_sha, c.last_scanned_at::text AS last_scanned_at,
+         COALESCE(r.runs_count, 0)::int AS runs_count,
+         COALESCE(r.spend_usd, 0)::float8 AS total_spend_usd
+  FROM pg_components c
+  LEFT JOIN (
+    SELECT component_id,
+           COUNT(*) FILTER (WHERE status = 'completed') AS runs_count,
+           SUM(cost_usd) AS spend_usd
+    FROM audit_runs
+    WHERE stage = 'discovery'
+    GROUP BY component_id
+  ) r ON r.component_id = c.id
+  ORDER BY c.priority ASC, c.id ASC
 `;
 
 const SQL_MODELS = `
@@ -141,8 +166,8 @@ const SQL_MODELS = `
   CROSS JOIN LATERAL jsonb_array_elements(s.models) WITH ORDINALITY AS e(m, ord)
   LEFT JOIN (
     SELECT model,
-           COUNT(*) AS runs,
-           COUNT(*) FILTER (WHERE status IN ('running', 'completing')) AS active_runs,
+           COUNT(*) FILTER (WHERE stage = 'discovery' AND status = 'completed') AS runs,
+           COUNT(*) FILTER (WHERE stage = 'discovery' AND status IN ('running', 'completing')) AS active_runs,
            SUM(input_tokens + output_tokens) AS tokens,
            SUM(cost_usd) AS cost_usd
     FROM audit_runs
@@ -153,6 +178,7 @@ const SQL_MODELS = `
            COUNT(*) FILTER (WHERE status <> 'logged_medium') AS candidates,
            COUNT(*) FILTER (WHERE status = 'confirmed_report') AS confirmed
     FROM public_findings_ledger
+    WHERE ${PUBLIC_FINDINGS_AS_OF_TODAY}
     GROUP BY model
   ) f ON f.model = e.m->>'id'
   WHERE s.id = 1
@@ -160,24 +186,24 @@ const SQL_MODELS = `
 `;
 
 const SQL_RUNS = `
-  SELECT id, component_id, stage, engine, verifier_slot, status, model,
-         thinking_level, commit_sha,
+  SELECT id, component_id, engine, status, model, thinking_level, commit_sha,
          input_tokens::float8 AS input_tokens,
          output_tokens::float8 AS output_tokens,
          cost_usd::float8 AS cost_usd,
-         findings_major_count, findings_medium_count, findings_discarded_count,
-         summary, created_at::text AS created_at, finished_at::text AS finished_at
+         created_at::text AS created_at, finished_at::text AS finished_at
   FROM audit_runs
+  WHERE stage = 'discovery'
   ORDER BY created_at DESC
   LIMIT 40
 `;
 
-const SQL_LEDGER = `
-  SELECT id, component_id, model, severity, status,
-         created_at::text AS created_at, updated_at::text AS updated_at
+const SQL_FINDING_COUNTS = `
+  SELECT 1 AS id,
+         COUNT(*) FILTER (WHERE status = 'confirmed_report')::int AS confirmed,
+         COUNT(*) FILTER (WHERE status = 'verifying')::int AS verifying,
+         COUNT(*) FILTER (WHERE status = 'logged_medium')::int AS medium
   FROM public_findings_ledger
-  ORDER BY updated_at DESC
-  LIMIT 500
+  WHERE ${PUBLIC_FINDINGS_AS_OF_TODAY}
 `;
 
 const SQL_TOKENS = `
@@ -216,31 +242,33 @@ export async function sealDashboardQueries(): Promise<SealedDashboardQueries | n
   if (!secret) return null;
 
   const realtime = createRealtime({ secret, db: "neondb" });
-  const [settings, components, models, runs, ledger, tokens, feed] = await Promise.all([
+  const dayStart = startOfUtcDay();
+  const [settings, components, models, runs, findingCounts, tokens, feed] = await Promise.all([
     realtime.seal({ query: rawSql<PublicSettingsRow>(SQL_SETTINGS, []) }),
     realtime.seal({ query: rawSql<PublicComponentRow>(SQL_COMPONENTS, []) }),
-    realtime.seal({ query: rawSql<PublicModelRow>(SQL_MODELS, []) }),
+    realtime.seal({ query: rawSql<PublicModelRow>(SQL_MODELS, [dayStart]) }),
     realtime.seal({ query: rawSql<PublicRunRow>(SQL_RUNS, []) }),
-    realtime.seal({ query: rawSql<PublicLedgerRow>(SQL_LEDGER, []) }),
+    realtime.seal({ query: rawSql<PublicFindingCountsRow>(SQL_FINDING_COUNTS, [dayStart]) }),
     realtime.seal({ query: rawSql<PublicTokenBucketRow>(SQL_TOKENS, []) }),
     realtime.seal({ query: rawSql<PublicFeedRow>(SQL_FEED, []) }),
   ]);
 
-  return { settings, components, models, runs, ledger, tokens, feed };
+  return { settings, components, models, runs, findingCounts, tokens, feed };
 }
 
 export async function fetchInitialDashboardData(): Promise<InitialDashboardData> {
   const db = getPool();
   if (!db) {
-    return { settings: [], components: [], models: [], runs: [], ledger: [], tokens: [], feed: [] };
+    return { settings: [], components: [], models: [], runs: [], findingCounts: [], tokens: [], feed: [] };
   }
+  const dayStart = startOfUtcDay();
   try {
-    const [settings, components, models, runs, ledger, tokens, feed] = await Promise.all([
+    const [settings, components, models, runs, findingCounts, tokens, feed] = await Promise.all([
       db.query<PublicSettingsRow>(SQL_SETTINGS),
       db.query<PublicComponentRow>(SQL_COMPONENTS),
-      db.query<PublicModelRow>(SQL_MODELS),
+      db.query<PublicModelRow>(SQL_MODELS, [dayStart]),
       db.query<PublicRunRow>(SQL_RUNS),
-      db.query<PublicLedgerRow>(SQL_LEDGER),
+      db.query<PublicFindingCountsRow>(SQL_FINDING_COUNTS, [dayStart]),
       db.query<PublicTokenBucketRow>(SQL_TOKENS),
       db.query<PublicFeedRow>(SQL_FEED),
     ]);
@@ -249,12 +277,12 @@ export async function fetchInitialDashboardData(): Promise<InitialDashboardData>
       components: components.rows,
       models: models.rows,
       runs: runs.rows,
-      ledger: ledger.rows,
+      findingCounts: findingCounts.rows,
       tokens: tokens.rows,
       feed: feed.rows,
     };
   } catch (error) {
     console.error("[dashboard] SSR query failed (schema may still be initializing):", error);
-    return { settings: [], components: [], models: [], runs: [], ledger: [], tokens: [], feed: [] };
+    return { settings: [], components: [], models: [], runs: [], findingCounts: [], tokens: [], feed: [] };
   }
 }

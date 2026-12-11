@@ -11,7 +11,7 @@ An open-source, autonomous security audit factory for `postgres/postgres` (`mast
 2. **Stage 1: Discovery (`pi` + Neon AI Gateway)**  
    A scan of a component launches one discovery run per model in `AI_MODELS` (default `kimi-k3-1-pro,gemini-4-neon,claude-opus-5-5,gpt-6-astra`), each inside its own ephemeral Vercel Sandbox with strict host egress allowlisting, checked out at the scan's commit. A run counts only when the agent finishes its turn and returns JSON in the expected shape; anything else is a failed run that keeps its token spend, and each model gets three attempts per scan. The scan finishes once every model has completed or used up its attempts. Runs, spend, and findings are attributed to the model that produced them. When the gateway returns `REQUEST_LIMIT_EXCEEDED`, the sandbox waits for the TPM window to reset and resumes the same pi session. Findings below `medium` are discarded. `medium` findings are logged quietly without triggering escalation. Only `high` and `critical` findings advance to Stage 2.
 3. **Stage 2: 4-Agent Verification Quorum**  
-   Every `high` or `critical` candidate is independently audited across 4 isolated sandboxes by skeptical `pi` verifiers, each with its own review angle. Slot N runs on the Nth model in `AI_MODELS`, so with four models each verifier is a different model. A slot that fails three times sends the candidate to human triage. A finding becomes a private review report only when at least 3 of 4 agents confirm it, zero agents reject it, average confidence is at least 0.75, and the path is reachable without superuser privileges.
+   Starting the UTC day after it was found, every `high` or `critical` candidate is independently audited across 4 isolated sandboxes by skeptical `pi` verifiers, each with its own review angle. Slot N runs on the Nth model in `AI_MODELS`, so with four models each verifier is a different model. A slot that fails three times sends the candidate to human triage. A finding becomes a private review report only when at least 3 of 4 agents confirm it, zero agents reject it, average confidence is at least 0.75, and the path is reachable without superuser privileges.
 
 ## Architecture
 
@@ -19,7 +19,7 @@ An open-source, autonomous security audit factory for `postgres/postgres` (`mast
 |---|---|
 | Orchestrator & Cron | Neon Function (`factory/src/index.ts`) + `* * * * *` Neon Trigger (`neon.ts`) |
 | Persistence | Lakebase Postgres (`factory/src/db.ts`) with strict separation between public counters and private findings/reports |
-| Agent Communication | Embedded `message-layer` on Postgres (`/ml/v1/*`) with public operational channels (`#factory-control`, `#scan-runs`, `#verification`) and private `#escalations` |
+| Agent Communication | Embedded `message-layer` on Postgres (`/ml/v1/*`) with public operational channels (`#factory-control`, `#scan-runs`) and private `#verification` and `#escalations` |
 | LLM Inference | Neon AI Gateway (`factory/src/models.ts`: Kimi K3.1 Pro, Gemini 4 Neon, Claude Opus 5.5, GPT-6 Astra, high thinking) priced per model from the gateway catalog, with rolling 60-second input TPM gating across all models and daily/total USD caps |
 | Execution Sandboxes | Vercel Enterprise Sandboxes (`@vercel/sandbox`) brokered via `POST /api/internal/sandbox` using `VERCEL_OIDC_TOKEN`. Each launch reserves its worst-case cost (all vCPUs busy for the full timeout, plus 0.1 GB transfer), lowered to the run's wall time once its sandbox is confirmed stopped. New runs stop once 31-day reservations reach 90% of `VERCEL_MONTHLY_BUDGET_USD` (default `10000`) |
 | Live Dashboard | Next.js 16 + Tailwind CSS + Neon Realtime (`web/`) showing run counts, AI Gateway spend, TPM headroom, per-model runs, spend, and finding counts, the component matrix, and aggregate counts only |
@@ -28,7 +28,7 @@ An open-source, autonomous security audit factory for `postgres/postgres` (`mast
 
 `pg-sentinel` performs defensive static source-code analysis only. It does not generate exploit scripts, weaponized payloads, or crash proofs-of-concept.
 
-The public dashboard and `/api/public-summary` endpoint expose aggregate counts and sanitized operational telemetry only. Vulnerability titles, file paths, call chains, verification reasoning, and final reports live exclusively in private Postgres tables accessible only through the authenticated `/mcp` endpoint (`list_reports`, `get_report`) for human review and responsible coordination with the PostgreSQL Security Team (`security@postgresql.org`).
+The public dashboard and `/api/public-summary` endpoint expose aggregate counts and sanitized operational telemetry only. They never say which subsystem a candidate is in: they show which subsystem each model is scanning and what it costs, plus counts of the candidates found before the current UTC day. Vulnerability titles, file paths, call chains, verification reasoning, and final reports live exclusively in private Postgres tables accessible only through the authenticated `/mcp` endpoint (`list_reports`, `get_report`) for human review and responsible coordination with the PostgreSQL Security Team (`security@postgresql.org`).
 
 ## Operator MCP interface
 
