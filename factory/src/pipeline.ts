@@ -17,7 +17,7 @@ import * as db from "./db.ts";
 import { getEnv } from "./env.ts";
 import { postFactoryMessage } from "./messaging.ts";
 import { isModelId, modelLabel, runCostUsd, type ModelId } from "./models.ts";
-import { classifyGatewayLimit, NO_USAGE, readPiRun, type GatewayLimitKind, type PiUsage } from "./pi-run.ts";
+import { NO_USAGE, readPiRun, type GatewayLimitKind, type PiUsage } from "./pi-run.ts";
 import * as sandbox from "./sandbox.ts";
 import { isScanDone, pickNextDiscovery, planScan } from "./scan-plan.ts";
 
@@ -500,7 +500,9 @@ async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
 }
 
 async function completeRun(run: db.AuditRunRow, poll: sandbox.SandboxPollResult): Promise<void> {
-  let failure: { error: string; usage: PiUsage; finishedAt?: Date } | undefined;
+  let failure:
+    | { error: string; usage: PiUsage; gatewayLimit?: GatewayLimitKind; finishedAt?: Date }
+    | undefined;
   try {
     if (poll.exitCode !== 0 || !poll.resultJson) {
       failure = { error: `Sandbox exited with code ${poll.exitCode ?? "unknown"}\n${poll.logTail}`, usage: NO_USAGE };
@@ -522,9 +524,9 @@ async function completeRun(run: db.AuditRunRow, poll: sandbox.SandboxPollResult)
   }
   try {
     if (failure) {
-      const limit = classifyGatewayLimit(failure.error);
-      if (limit) {
-        await throttleRun(run, limit, failure.error, failure.usage, failure.finishedAt ?? run.created_at);
+      if (failure.gatewayLimit) {
+        const occurredAt = new Date(Math.min((failure.finishedAt ?? run.created_at).getTime(), Date.now()));
+        await throttleRun(run, failure.gatewayLimit, failure.error, failure.usage, occurredAt);
       } else {
         await failRun(run, failure.error, failure.usage);
       }

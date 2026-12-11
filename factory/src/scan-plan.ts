@@ -45,7 +45,6 @@ export function pickNextDiscovery(input: {
   activeByModel: ReadonlyMap<string, number>;
   maxPerModel: number;
   maxAttempts: number;
-  maxScanningComponents?: number;
 }): DiscoveryChoice | undefined {
   const hasCapacity = (model: ModelId) => (input.activeByModel.get(model) ?? 0) < input.maxPerModel;
   for (const scan of input.scanning) {
@@ -53,8 +52,9 @@ export function pickNextDiscovery(input: {
     const model = plan.pending.find(hasCapacity);
     if (model) return { kind: "resume", componentId: scan.componentId, model };
   }
-  const maxScanning = input.maxScanningComponents ?? input.maxPerModel * 2;
-  if (input.scanning.length >= maxScanning) return undefined;
+  // Cap concurrent in-progress scans to 2x per-model concurrency so faster models stay busy without
+  // queueing every component behind one slower model.
+  if (input.scanning.length >= input.maxPerModel * 2) return undefined;
   const model = input.models.find(hasCapacity);
   return model ? { kind: "start_new", model } : undefined;
 }

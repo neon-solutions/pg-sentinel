@@ -431,8 +431,9 @@ export async function pauseFactoryIfRunning(): Promise<boolean> {
   return rows.length === 1;
 }
 
-// Records an external AI Gateway daily-limit reset time only when it is still in the future
-// and advances any stored timestamp, so an error processed past midnight cannot lock out the new day.
+// Advances the stored reset timestamp only while it is still in the future (and at most 1 day out),
+// so stale errors processed past midnight never emit a retroactive pause notice and a skewed sandbox
+// clock cannot lock out future days.
 export async function markGatewayDailyLimitHit(until: Date): Promise<Date | undefined> {
   await ensureSchema();
   const { rows } = await getPool().query<{ gateway_limited_until: Date }>(
@@ -440,6 +441,7 @@ export async function markGatewayDailyLimitHit(until: Date): Promise<Date | unde
      SET gateway_limited_until = $1, updated_at = now()
      WHERE id = 1
        AND $1 > now()
+       AND $1 <= now() + interval '1 day'
        AND (gateway_limited_until IS NULL OR gateway_limited_until < $1)
      RETURNING gateway_limited_until`,
     [until],
@@ -920,8 +922,7 @@ export async function nextPendingExploitSlot(
       return { finding, slot };
     }
   }
-  const firstSlot = ([1, 2, 3, 4] as const).find((s) => allowedSlots.has(s));
-  if (!firstSlot) return undefined;
+  const [firstSlot] = [...allowedSlots].sort((a, b) => a - b);
   // No exploitation runs yet: the first launch flips the candidate, atomically so overlapping ticks
   // can't schedule it twice.
   const { rows: fresh } = await pool.query<FindingRow>(
@@ -943,7 +944,7 @@ export async function nextPendingExploitSlot(
     `UPDATE public_findings_ledger SET status = 'exploiting', updated_at = now() WHERE id = $1`,
     [finding.id],
   );
-  return { finding, slot: firstSlot };
+  return { finding, slot: firstSlot! };
 }
 
 export async function recordExploitResult(input: {

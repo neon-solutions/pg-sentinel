@@ -51,6 +51,7 @@ export interface LaunchGateInput {
   readonly now?: Date;
 }
 
+// Verified against live Neon AI Gateway 429 Retry-After headers: daily spend limits reset at 00:00 UTC.
 export function nextUtcMidnight(at: Date): Date {
   return new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate() + 1));
 }

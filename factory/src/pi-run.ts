@@ -123,7 +123,7 @@ while [ $(( $(date +%s) + ${maxWait} )) -lt "$DEADLINE" ]; do
   fi
   wait_s=${waitExpr}
   echo "[pg-sentinel] AI Gateway rate limit on attempt $attempt; resuming the pi session in \${wait_s}s"
-  if [ "$wait_s" -gt 0 ]; then sleep "$wait_s"; fi
+  sleep "$wait_s"
   attempt=$((attempt + 1))
   run_pi "${CONTINUE_PROMPT}" "${outDir}/pi-$attempt.jsonl"
 done
@@ -173,7 +173,13 @@ export const NO_USAGE: PiUsage = {
 
 export type PiRunOutcome<T> =
   | { readonly ok: true; readonly usage: PiUsage; readonly output: T }
-  | { readonly ok: false; readonly usage: PiUsage; readonly error: string; readonly finishedAt?: Date };
+  | {
+      readonly ok: false;
+      readonly usage: PiUsage;
+      readonly error: string;
+      readonly gatewayLimit?: GatewayLimitKind;
+      readonly finishedAt?: Date;
+    };
 
 // Prose before the object can contain braces too, so each opening brace is tried in turn.
 function parseTrailingJsonObject(text: string): unknown {
@@ -206,15 +212,24 @@ export function readPiRun<T>(resultJson: string, outputSchema: z.ZodType<T>): Pi
     calls,
   };
   const finishedAt = summary.finishedAt ? new Date(summary.finishedAt) : undefined;
-  const fail = (error: string): PiRunOutcome<T> => ({ ok: false, usage, error, ...(finishedAt && { finishedAt }) });
+  const fail = (error: string, gatewayLimit?: GatewayLimitKind): PiRunOutcome<T> => ({
+    ok: false,
+    usage,
+    error,
+    ...(gatewayLimit && { gatewayLimit }),
+    ...(finishedAt && { finishedAt }),
+  });
 
   const last = summary.messages.at(-1);
   if (!last) {
     return fail(`pi produced no assistant message (${summary.unparsedLines} unparsable output lines).`);
   }
   if (last.stopReason !== "stop") {
+    // Classify only structured API errors so model prose in finalText can never trip a factory-wide halt.
+    const gatewayLimit = last.stopReason === "error" ? classifyGatewayLimit(last.error ?? "") : undefined;
     return fail(
       `pi ended with stopReason "${last.stopReason}" after ${summary.attempts} attempt(s): ${last.error ?? "no error message"}`,
+      gatewayLimit,
     );
   }
 

@@ -222,4 +222,23 @@ describe("readPiRun", () => {
     const wrongShape = readPiRun(summarize(eventsFile("wrong.jsonl", [wrong])), outputSchema);
     expect(!wrongShape.ok && wrongShape.error).toMatch(/^pi's final JSON does not match the expected shape/);
   });
+
+  it("sets gatewayLimit only from structured API errors, never from model prose", () => {
+    const proseCredits = assistantEnd({
+      stopReason: "stop",
+      content: [{ type: "text", text: "The code warns when the credit balance is below zero or hits a daily spend limit." }],
+    });
+    const proseOutcome = readPiRun(summarize(eventsFile("prose-credits.jsonl", [proseCredits])), outputSchema);
+    expect(proseOutcome.ok).toBe(false);
+    expect(!proseOutcome.ok && proseOutcome.gatewayLimit).toBeUndefined();
+
+    const apiDaily = readPiRun(summarize(eventsFile("api-daily.jsonl", [gatewayDailyLimitJson])), outputSchema);
+    expect(!apiDaily.ok && apiDaily.gatewayLimit).toBe("daily_spend");
+
+    const apiCredits = readPiRun(summarize(eventsFile("api-credits.jsonl", [gatewayCreditsExhausted])), outputSchema);
+    expect(!apiCredits.ok && apiCredits.gatewayLimit).toBe("credits_exhausted");
+
+    const apiTpm = readPiRun(summarize(eventsFile("api-tpm.jsonl", [gatewayRateLimit])), outputSchema);
+    expect(!apiTpm.ok && apiTpm.gatewayLimit).toBeUndefined();
+  });
 });
