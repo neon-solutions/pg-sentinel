@@ -27,6 +27,10 @@ export default defineConfig({
         },
         AI_THINKING_LEVEL: { value: process.env.AI_THINKING_LEVEL ?? "high", required: true },
         MAX_CONCURRENT_RUNS: { value: process.env.MAX_CONCURRENT_RUNS ?? "8", required: true },
+        MAX_CONCURRENT_RUNS_PER_MODEL: {
+          value: process.env.MAX_CONCURRENT_RUNS_PER_MODEL ?? "2",
+          required: true,
+        },
         TPM_INPUT_CEILING: { value: process.env.TPM_INPUT_CEILING ?? "450000", required: true },
         DAILY_BUDGET_USD: { value: process.env.DAILY_BUDGET_USD ?? "500", required: true },
         TOTAL_BUDGET_USD: { value: process.env.TOTAL_BUDGET_USD ?? "50000", required: true },

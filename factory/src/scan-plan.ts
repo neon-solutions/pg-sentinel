@@ -32,3 +32,29 @@ export function planScan(models: readonly ModelId[], runs: readonly ScanRun[], m
 export function isScanDone(plan: ScanPlan): boolean {
   return plan.pending.length === 0 && plan.activeRuns === 0;
 }
+
+export type DiscoveryChoice =
+  | { readonly kind: "resume"; readonly componentId: string; readonly model: ModelId }
+  | { readonly kind: "start_new"; readonly model: ModelId };
+
+// Prefers models still owed by an in-progress scan, while keeping each model within its per-model cap
+// and bounding how many components stay scanning at once when one model lags.
+export function pickNextDiscovery(input: {
+  models: readonly ModelId[];
+  scanning: ReadonlyArray<{ readonly componentId: string; readonly runs: readonly ScanRun[] }>;
+  activeByModel: ReadonlyMap<string, number>;
+  maxPerModel: number;
+  maxAttempts: number;
+  maxScanningComponents?: number;
+}): DiscoveryChoice | undefined {
+  const hasCapacity = (model: ModelId) => (input.activeByModel.get(model) ?? 0) < input.maxPerModel;
+  for (const scan of input.scanning) {
+    const plan = planScan(input.models, scan.runs, input.maxAttempts);
+    const model = plan.pending.find(hasCapacity);
+    if (model) return { kind: "resume", componentId: scan.componentId, model };
+  }
+  const maxScanning = input.maxScanningComponents ?? input.maxPerModel * 2;
+  if (input.scanning.length >= maxScanning) return undefined;
+  const model = input.models.find(hasCapacity);
+  return model ? { kind: "start_new", model } : undefined;
+}

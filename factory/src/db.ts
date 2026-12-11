@@ -204,6 +204,7 @@ CREATE TABLE IF NOT EXISTS factory_feed (
 CREATE INDEX IF NOT EXISTS idx_factory_feed_created_at ON factory_feed (created_at DESC);
 
 ALTER TABLE factory_settings ADD COLUMN IF NOT EXISTS models jsonb NOT NULL DEFAULT '[]';
+ALTER TABLE factory_settings ADD COLUMN IF NOT EXISTS gateway_limited_until timestamptz;
 ALTER TABLE pg_components ADD COLUMN IF NOT EXISTS scan_commit_sha text;
 ALTER TABLE pg_components ADD COLUMN IF NOT EXISTS scan_started_at timestamptz;
 -- Scans started before per-model scans have no start time to collect their runs by.
@@ -288,6 +289,7 @@ export interface FactorySettingsRow {
   daily_budget_usd: string;
   total_budget_usd: string;
   tpm_input_ceiling: number;
+  gateway_limited_until: Date | null;
   last_tick_at: Date | null;
   updated_at: Date;
 }
@@ -410,10 +412,39 @@ export async function touchTick(commitSha: string | null): Promise<void> {
 export async function setPaused(paused: boolean): Promise<FactorySettingsRow> {
   await ensureSchema();
   const { rows } = await getPool().query<FactorySettingsRow>(
-    `UPDATE factory_settings SET paused = $1, updated_at = now() WHERE id = 1 RETURNING *`,
+    `UPDATE factory_settings
+     SET paused = $1,
+         gateway_limited_until = CASE WHEN $1 THEN gateway_limited_until ELSE NULL END,
+         updated_at = now()
+     WHERE id = 1
+     RETURNING *`,
     [paused],
   );
   return rows[0]!;
+}
+
+export async function pauseFactoryIfRunning(): Promise<boolean> {
+  await ensureSchema();
+  const { rows } = await getPool().query<{ id: number }>(
+    `UPDATE factory_settings SET paused = true, updated_at = now() WHERE id = 1 AND paused = false RETURNING id`,
+  );
+  return rows.length === 1;
+}
+
+// Records an external AI Gateway daily-limit reset time only when it is still in the future
+// and advances any stored timestamp, so an error processed past midnight cannot lock out the new day.
+export async function markGatewayDailyLimitHit(until: Date): Promise<Date | undefined> {
+  await ensureSchema();
+  const { rows } = await getPool().query<{ gateway_limited_until: Date }>(
+    `UPDATE factory_settings
+     SET gateway_limited_until = $1, updated_at = now()
+     WHERE id = 1
+       AND $1 > now()
+       AND (gateway_limited_until IS NULL OR gateway_limited_until < $1)
+     RETURNING gateway_limited_until`,
+    [until],
+  );
+  return rows[0]?.gateway_limited_until;
 }
 
 export async function listComponents(): Promise<ComponentRow[]> {
@@ -621,7 +652,7 @@ export async function countFailedVerificationRuns(findingId: string, slot: numbe
 
 export async function finishRun(input: {
   runId: string;
-  status: "completed" | "failed";
+  status: "completed" | "failed" | "throttled";
   inputTokens: number;
   outputTokens: number;
   cachedInputTokens: number;
@@ -795,9 +826,10 @@ export async function recordDiscoveryFinding(input: {
 // verification spend and the discovery runs it holds back are public.
 const FOUND_BEFORE_TODAY = "created_at < date_trunc('day', now())";
 
-export async function nextPendingVerificationSlot(): Promise<
-  { finding: FindingRow; slot: 1 | 2 | 3 | 4 } | undefined
-> {
+export async function nextPendingVerificationSlot(
+  allowedSlots: ReadonlySet<1 | 2 | 3 | 4>,
+): Promise<{ finding: FindingRow; slot: 1 | 2 | 3 | 4 } | undefined> {
+  if (allowedSlots.size === 0) return undefined;
   await ensureSchema();
   const pool = getPool();
   const { rows: verifying } = await pool.query<FindingRow>(
@@ -811,6 +843,7 @@ export async function nextPendingVerificationSlot(): Promise<
     );
     const taken = new Set(existing.map((r) => r.verifier_slot));
     for (const slot of [1, 2, 3, 4] as const) {
+      if (!allowedSlots.has(slot)) continue;
       if (!taken.has(slot)) return { finding, slot };
     }
   }
@@ -843,7 +876,9 @@ export async function countFailedExploitRuns(findingId: string, slot: number): P
 // in aggregate, and starting right after discovery would point at the candidate's subsystem through timing.
 export async function nextPendingExploitSlot(
   maxAttempts: number,
+  allowedSlots: ReadonlySet<1 | 2 | 3 | 4>,
 ): Promise<{ finding: FindingRow; slot: 1 | 2 | 3 | 4 } | undefined> {
+  if (allowedSlots.size === 0) return undefined;
   await ensureSchema();
   const pool = getPool();
   const { rows: exploiting } = await pool.query<FindingRow>(
@@ -863,7 +898,7 @@ export async function nextPendingExploitSlot(
     // A slot that burned through its attempts is done, not free: relaunching it would starve the other slots.
     const taken = new Set(
       existing
-        .filter((r) => r.status !== "failed")
+        .filter((r) => r.status === "running" || r.status === "completing" || r.status === "completed")
         .map((r) => r.verifier_slot),
     );
     const failedBySlot = new Map<number, number>();
@@ -876,6 +911,7 @@ export async function nextPendingExploitSlot(
       if (r.had_sandbox) failedBySlot.set(r.verifier_slot, (failedBySlot.get(r.verifier_slot) ?? 0) + 1);
     }
     for (const slot of [1, 2, 3, 4] as const) {
+      if (!allowedSlots.has(slot)) continue;
       if (taken.has(slot)) continue;
       if ((failedBySlot.get(slot) ?? 0) >= maxAttempts) continue;
       // A launch that fails deterministically would otherwise be retried every tick.
@@ -884,6 +920,8 @@ export async function nextPendingExploitSlot(
       return { finding, slot };
     }
   }
+  const firstSlot = ([1, 2, 3, 4] as const).find((s) => allowedSlots.has(s));
+  if (!firstSlot) return undefined;
   // No exploitation runs yet: the first launch flips the candidate, atomically so overlapping ticks
   // can't schedule it twice.
   const { rows: fresh } = await pool.query<FindingRow>(
@@ -905,7 +943,7 @@ export async function nextPendingExploitSlot(
     `UPDATE public_findings_ledger SET status = 'exploiting', updated_at = now() WHERE id = $1`,
     [finding.id],
   );
-  return { finding, slot: 1 };
+  return { finding, slot: firstSlot };
 }
 
 export async function recordExploitResult(input: {
@@ -1213,6 +1251,7 @@ export async function getPublicSummary(): Promise<{
     totalBudgetUsd: number;
     tpmInputCeiling: number;
     vercelMonthlyBudgetUsd: number;
+    gatewayLimitedUntil: Date | null;
     lastTickAt: Date | null;
   };
   budget: Awaited<ReturnType<typeof getBudgetMetrics>>;
@@ -1277,6 +1316,7 @@ export async function getPublicSummary(): Promise<{
       totalBudgetUsd: Number(settings.total_budget_usd),
       tpmInputCeiling: settings.tpm_input_ceiling,
       vercelMonthlyBudgetUsd: getEnv().VERCEL_MONTHLY_BUDGET_USD,
+      gatewayLimitedUntil: settings.gateway_limited_until,
       lastTickAt: settings.last_tick_at,
     },
     budget,

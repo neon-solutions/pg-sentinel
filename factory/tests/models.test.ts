@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildPiModelsJson, MODEL_IDS, piModelRef, runCostUsd } from "../src/models.ts";
-import { isScanDone, planScan, type ScanRun } from "../src/scan-plan.ts";
+import { isScanDone, pickNextDiscovery, planScan, type ScanRun } from "../src/scan-plan.ts";
 
 describe("runCostUsd", () => {
   it("prices uncached input, cache reads, cache writes, and output at the model's rates", () => {
@@ -58,9 +58,71 @@ describe("planScan", () => {
     });
   });
 
+  it("does not count throttled runs toward the attempt cap", () => {
+    const runs = [
+      run("kimi-k3-1-pro", "throttled"),
+      run("kimi-k3-1-pro", "throttled"),
+      run("kimi-k3-1-pro", "throttled"),
+      run("kimi-k3-1-pro", "throttled"),
+    ];
+    const plan = planScan(models, runs, 3);
+    expect(plan.pending).toContain("kimi-k3-1-pro");
+    expect(plan.exhausted).toEqual([]);
+  });
+
   it("is done only when no model is pending and no run is active, including runs of removed models", () => {
     const finished = [run("kimi-k3-1-pro", "completed"), run("gemini-4-neon", "completed"), run("claude-opus-5-5", "completed")];
     expect(isScanDone(planScan(models, finished, 3))).toBe(true);
     expect(isScanDone(planScan(models, [...finished, run("gpt-6-astra", "running")], 3))).toBe(false);
+  });
+});
+
+describe("pickNextDiscovery", () => {
+  const models = ["kimi-k3-1-pro", "gemini-4-neon", "claude-opus-5-5"] as const;
+  const run = (model: string, status: ScanRun["status"]): ScanRun => ({ model, status, hadSandbox: true });
+
+  it("skips a model already at the per-model cap and starts a free model instead", () => {
+    const choice = pickNextDiscovery({
+      models,
+      scanning: [
+        {
+          componentId: "comp-a",
+          runs: [run("kimi-k3-1-pro", "completed"), run("claude-opus-5-5", "completed"), run("gemini-4-neon", "failed")],
+        },
+      ],
+      activeByModel: new Map([["gemini-4-neon", 2]]),
+      maxPerModel: 2,
+      maxAttempts: 3,
+    });
+    expect(choice).toEqual({ kind: "start_new", model: "kimi-k3-1-pro" });
+  });
+
+  it("stops starting new scans once scanning components reach the cap", () => {
+    const waitingOnGemini = (componentId: string) => ({
+      componentId,
+      runs: [run("kimi-k3-1-pro", "completed"), run("claude-opus-5-5", "completed"), run("gemini-4-neon", "failed")],
+    });
+    const choice = pickNextDiscovery({
+      models,
+      scanning: [waitingOnGemini("a"), waitingOnGemini("b"), waitingOnGemini("c"), waitingOnGemini("d")],
+      activeByModel: new Map([["gemini-4-neon", 2]]),
+      maxPerModel: 2,
+      maxAttempts: 3,
+    });
+    expect(choice).toBeUndefined();
+  });
+
+  it("resumes an existing scan's pending model when it has capacity", () => {
+    const choice = pickNextDiscovery({
+      models,
+      scanning: [{ componentId: "comp-a", runs: [run("kimi-k3-1-pro", "completed")] }],
+      activeByModel: new Map([
+        ["kimi-k3-1-pro", 2],
+        ["gemini-4-neon", 1],
+      ]),
+      maxPerModel: 2,
+      maxAttempts: 3,
+    });
+    expect(choice).toEqual({ kind: "resume", componentId: "comp-a", model: "gemini-4-neon" });
   });
 });
