@@ -13,9 +13,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "pg-sentinel — Autonomous PostgreSQL Security Factory",
+  title: "pg-sentinel",
   description:
-    "Open-source security audit factory continuously scanning PostgreSQL master across 18 trust-boundary components with deepsec, 4-agent verification quorum, Neon AI Gateway, and live Neon Realtime telemetry.",
+    "Open-source security auditing for PostgreSQL master. Live run counts, AI Gateway spend, and aggregate finding counts.",
 };
 
 export default function RootLayout({
@@ -24,10 +24,8 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className={`${inter.variable} ${jetbrainsMono.variable} dark`}>
-      <body className="font-sans neon-grid-bg text-[#f3f5f8] selection:bg-[#00e599]/30 selection:text-white">
-        {children}
-      </body>
+    <html lang="en" className={`${inter.variable} ${jetbrainsMono.variable}`}>
+      <body className="font-sans text-ink selection:bg-neon/30 selection:text-white">{children}</body>
     </html>
   );
 }

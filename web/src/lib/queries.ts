@@ -32,7 +32,7 @@ export interface PublicRunRow {
   stage: "discovery" | "verification";
   engine: "deepsec" | "pi";
   verifier_slot: number | null;
-  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  status: "queued" | "running" | "completing" | "completed" | "failed" | "cancelled";
   model: string;
   thinking_level: string;
   commit_sha: string;

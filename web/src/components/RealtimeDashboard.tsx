@@ -1,23 +1,7 @@
 "use client";
 
-import {
-  createRealtimeClient,
-  type SealedLiveQuery,
-} from "@neon/realtime/client";
+import { createRealtimeClient } from "@neon/realtime/client";
 import { RealtimeProvider, useLiveQuery } from "@neon/realtime-react";
-import {
-  Activity,
-  Cpu,
-  Database,
-  GitBranch,
-  Lock,
-  MessageSquare,
-  Radio,
-  ShieldAlert,
-  ShieldCheck,
-  Sparkles,
-  Terminal,
-} from "lucide-react";
 import { useCallback, useMemo } from "react";
 import type {
   InitialDashboardData,
@@ -36,20 +20,22 @@ interface Props {
   initial: InitialDashboardData;
 }
 
+const REPO_URL = "https://github.com/neon-solutions/pg-sentinel";
+
 function formatUsd(value: number): string {
-  if (value >= 1000) return `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-  if (value >= 1) return `$${value.toFixed(2)}`;
-  return `$${value.toFixed(4)}`;
+  if (value === 0) return "$0";
+  if (value < 0.01) return "<$0.01";
+  return `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
-function formatTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+function formatCompact(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
   return String(n);
 }
 
 function formatRelative(iso: string | null): string {
-  if (!iso) return "never";
+  if (!iso) return "—";
   const deltaSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
   if (deltaSec < 60) return `${deltaSec}s ago`;
   if (deltaSec < 3600) return `${Math.floor(deltaSec / 60)}m ago`;
@@ -57,22 +43,330 @@ function formatRelative(iso: string | null): string {
   return `${Math.floor(deltaSec / 86_400)}d ago`;
 }
 
-function statusPillClasses(status: string): string {
-  switch (status) {
-    case "running":
-    case "scanning":
-      return "bg-[#00e599]/15 text-[#00e599] border-[#00e599]/35";
-    case "verifying":
-      return "bg-amber-400/15 text-amber-300 border-amber-400/35";
-    case "completed":
-      return "bg-sky-400/15 text-sky-300 border-sky-400/30";
-    case "failed":
-      return "bg-rose-500/15 text-rose-300 border-rose-500/35";
-    case "queued":
-      return "bg-white/5 text-[#98a2b3] border-white/15";
-    default:
-      return "bg-white/5 text-[#667085] border-white/10";
-  }
+const STATUS_STYLES: Record<string, { label: string; dot: string; text: string }> = {
+  running: { label: "Running", dot: "bg-neon", text: "text-ink" },
+  completing: { label: "Finishing", dot: "bg-neon", text: "text-ink" },
+  scanning: { label: "Scanning", dot: "bg-neon", text: "text-ink" },
+  verifying: { label: "Verifying", dot: "bg-amber-400", text: "text-ink" },
+  completed: { label: "Done", dot: "bg-ink-3", text: "text-ink-2" },
+  failed: { label: "Failed", dot: "bg-red-400", text: "text-red-300" },
+  cancelled: { label: "Cancelled", dot: "bg-ink-3", text: "text-ink-3" },
+  queued: { label: "Queued", dot: "border border-ink-3", text: "text-ink-3" },
+  paused: { label: "Paused", dot: "bg-ink-3", text: "text-ink-3" },
+};
+
+function Status({ value }: { value: string }) {
+  const style = STATUS_STYLES[value] ?? { label: value, dot: "bg-line", text: "text-ink-3" };
+  return (
+    <span className={`inline-flex items-center gap-2 ${style.text}`}>
+      <span className={`size-1.5 rounded-full ${style.dot}`} />
+      {style.label}
+    </span>
+  );
+}
+
+function RelativeTime({ iso }: { iso: string | null }) {
+  return <span suppressHydrationWarning>{formatRelative(iso)}</span>;
+}
+
+function Header({ live }: { live: boolean }) {
+  return (
+    <header className="border-b border-line">
+      <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-5 sm:px-8">
+        <div className="flex items-center gap-2.5">
+          <img src="/neon-logomark.svg" alt="" className="size-5" />
+          <span className="text-sm font-medium">pg-sentinel</span>
+        </div>
+        <div className="flex items-center gap-6 text-sm text-ink-2">
+          <span className="inline-flex items-center gap-2">
+            <span className={`size-1.5 rounded-full ${live ? "bg-neon" : "bg-ink-3"}`} />
+            {live ? "Live" : "Snapshot"}
+          </span>
+          <a href={REPO_URL} target="_blank" rel="noreferrer" className="transition-colors hover:text-ink">
+            GitHub
+          </a>
+        </div>
+      </div>
+    </header>
+  );
+}
+
+function MetaLine({
+  settings,
+  latestRun,
+}: {
+  settings: PublicSettingsRow;
+  latestRun: PublicRunRow | undefined;
+}) {
+  const parts = [
+    `${settings.target_repo}@${settings.last_commit_sha?.slice(0, 7) ?? settings.target_branch}`,
+    latestRun && `${latestRun.model}, ${latestRun.thinking_level} thinking`,
+    settings.paused && "paused",
+  ].filter(Boolean);
+
+  return (
+    <p className="font-mono text-xs text-ink-3">
+      {parts.join(" · ")} · last tick <RelativeTime iso={settings.last_tick_at} />
+    </p>
+  );
+}
+
+function Hero({
+  settings,
+  latestRun,
+}: {
+  settings: PublicSettingsRow | undefined;
+  latestRun: PublicRunRow | undefined;
+}) {
+  return (
+    <section className="space-y-5 pt-14 pb-10 sm:pt-20">
+      <h1 className="max-w-3xl text-3xl font-semibold tracking-tight text-balance sm:text-4xl">
+        Continuous security auditing for PostgreSQL
+      </h1>
+      <p className="max-w-2xl text-base leading-relaxed text-ink-2">
+        pg-sentinel scans the PostgreSQL master branch one subsystem at a time with deepsec. A
+        high or critical finding reaches human review only after at least three of four
+        independent verifiers confirm it and none reject it.
+      </p>
+      <p className="max-w-2xl text-sm leading-relaxed text-ink-3">
+        Findings stay private until a maintainer reviews them and reports them to the PostgreSQL
+        Security Team. This page shows counts only.
+      </p>
+      {settings && <MetaLine settings={settings} latestRun={latestRun} />}
+    </section>
+  );
+}
+
+function Stat({
+  label,
+  value,
+  detail,
+  className = "",
+}: {
+  label: string;
+  value: string;
+  detail: string;
+  className?: string;
+}) {
+  return (
+    <div className={`bg-canvas py-6 pr-4 max-lg:even:pl-4 lg:px-6 lg:first:pl-0 ${className}`}>
+      <div className="text-sm text-ink-3">{label}</div>
+      <div className="mt-2 text-2xl font-medium tracking-tight tabular-nums">{value}</div>
+      <div className="mt-1 text-xs text-ink-3 tabular-nums">{detail}</div>
+    </div>
+  );
+}
+
+function Stats({
+  settings,
+  components,
+  runs,
+  ledger,
+  tokens,
+}: {
+  settings: PublicSettingsRow | undefined;
+  components: readonly PublicComponentRow[];
+  runs: readonly PublicRunRow[];
+  ledger: readonly PublicLedgerRow[];
+  tokens: readonly PublicTokenBucketRow[];
+}) {
+  const now = Date.now();
+  const dayStart = new Date();
+  dayStart.setUTCHours(0, 0, 0, 0);
+
+  const completedRuns = components.reduce((sum, c) => sum + Number(c.runs_count || 0), 0);
+  const totalSpend = components.reduce((sum, c) => sum + Number(c.total_spend_usd || 0), 0);
+  const activeRuns = runs.filter((r) => r.status === "running" || r.status === "completing").length;
+  const dailySpend = tokens
+    .filter((t) => new Date(t.recorded_at).getTime() >= dayStart.getTime())
+    .reduce((sum, t) => sum + Number(t.cost_usd || 0), 0);
+  const inputTpm = tokens
+    .filter((t) => now - new Date(t.recorded_at).getTime() <= 60_000)
+    .reduce((sum, t) => sum + Number(t.input_tokens || 0), 0);
+  const scanned = components.filter((c) => c.last_scanned_at).length;
+  const inProgress = components.filter((c) => c.status === "scanning" || c.status === "verifying").length;
+  const confirmed = ledger.filter((f) => f.status === "confirmed_report").length;
+  const verifying = ledger.filter((f) => f.status === "verifying").length;
+  const medium = ledger.filter((f) => f.status === "logged_medium").length;
+
+  return (
+    <section className="grid grid-cols-2 gap-px border-y border-line bg-line lg:grid-cols-5">
+      <Stat label="Completed runs" value={String(completedRuns)} detail={`${activeRuns} running now`} />
+      <Stat
+        label="AI Gateway spend"
+        value={formatUsd(totalSpend)}
+        detail={
+          settings
+            ? `${formatUsd(dailySpend)} today of $${Number(settings.total_budget_usd).toLocaleString("en-US")}`
+            : `${formatUsd(dailySpend)} today`
+        }
+      />
+      <Stat
+        label="Input tokens / min"
+        value={formatCompact(inputTpm)}
+        detail={settings ? `limit ${formatCompact(Number(settings.tpm_input_ceiling))}` : ""}
+      />
+      <Stat
+        label="Subsystems scanned"
+        value={`${scanned} / ${components.length}`}
+        detail={`${inProgress} in progress`}
+      />
+      <Stat
+        label="Confirmed findings"
+        value={String(confirmed)}
+        detail={`${verifying} in verification · ${medium} medium`}
+        className="col-span-2 lg:col-span-1"
+      />
+    </section>
+  );
+}
+
+function SectionHeading({ title, meta }: { title: string; meta?: string }) {
+  return (
+    <div className="mb-3 flex items-baseline justify-between gap-4">
+      <h2 className="text-sm font-medium">{title}</h2>
+      {meta && <span className="text-xs text-ink-3">{meta}</span>}
+    </div>
+  );
+}
+
+const TH = "py-2.5 text-left text-xs font-normal text-ink-3";
+const TD = "py-3 align-middle";
+
+function ComponentsTable({ components }: { components: readonly PublicComponentRow[] }) {
+  return (
+    <section>
+      <SectionHeading title="Subsystems" meta="Ordered by attacker exposure" />
+      <table className="w-full text-sm">
+        <thead className="border-b border-line">
+          <tr>
+            <th className={`${TH} hidden w-12 sm:table-cell`}>Tier</th>
+            <th className={TH}>Subsystem</th>
+            <th className={`${TH} w-24 sm:w-32`}>Status</th>
+            <th className={`${TH} hidden w-20 text-right sm:table-cell`}>Runs</th>
+            <th className={`${TH} hidden w-24 text-right sm:table-cell`}>Spend</th>
+            <th className={`${TH} w-20 text-right sm:w-24`}>Last scan</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-line">
+          {components.map((c) => (
+            <tr key={c.id}>
+              <td className={`${TD} hidden font-mono text-xs text-ink-3 sm:table-cell`}>P{c.priority}</td>
+              <td className={`${TD} pr-4`} title={c.trust_boundary}>
+                {c.name}
+              </td>
+              <td className={TD}>
+                <Status value={c.status} />
+              </td>
+              <td className={`${TD} hidden text-right text-ink-2 tabular-nums sm:table-cell`}>{c.runs_count}</td>
+              <td className={`${TD} hidden text-right text-ink-2 tabular-nums sm:table-cell`}>
+                {formatUsd(Number(c.total_spend_usd || 0))}
+              </td>
+              <td className={`${TD} text-right text-ink-3 tabular-nums`}>
+                <RelativeTime iso={c.last_scanned_at} />
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
+  );
+}
+
+function RunsTable({
+  runs,
+  componentNames,
+}: {
+  runs: readonly PublicRunRow[];
+  componentNames: ReadonlyMap<string, string>;
+}) {
+  const visible = runs.slice(0, 15);
+  return (
+    <section>
+      <SectionHeading title="Recent runs" />
+      {visible.length === 0 ? (
+        <p className="border-t border-line py-6 text-sm text-ink-3">No runs yet.</p>
+      ) : (
+        <table className="w-full text-sm">
+          <thead className="border-b border-line">
+            <tr>
+              <th className={TH}>Subsystem</th>
+              <th className={`${TH} hidden sm:table-cell`}>Stage</th>
+              <th className={`${TH} w-24 sm:w-28`}>Status</th>
+              <th className={`${TH} hidden w-20 text-right sm:table-cell`}>Tokens</th>
+              <th className={`${TH} w-20 text-right`}>Started</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {visible.map((run) => (
+              <tr key={run.id}>
+                <td className={`${TD} pr-4`}>{componentNames.get(run.component_id) ?? run.component_id}</td>
+                <td className={`${TD} hidden pr-4 text-ink-2 sm:table-cell`}>
+                  {run.stage === "discovery" ? "Discovery" : `Verification ${run.verifier_slot}/4`}
+                </td>
+                <td className={TD}>
+                  <Status value={run.status} />
+                </td>
+                <td className={`${TD} hidden text-right text-ink-2 tabular-nums sm:table-cell`}>
+                  {formatCompact(Number(run.input_tokens || 0) + Number(run.output_tokens || 0))}
+                </td>
+                <td className={`${TD} text-right text-ink-3 tabular-nums`}>
+                  <RelativeTime iso={run.created_at} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </section>
+  );
+}
+
+// The commit and model are already in the hero meta line; sandbox names mean nothing to visitors.
+function cleanFeedBody(body: string): string {
+  return body
+    .replace(/^\[[^\]]+\]\s*/, "")
+    .replace(/\s*(?:\(|in sandbox )pgs-[\w-]+\)?/g, "")
+    .replace(/\s*@ [0-9a-f]{7,40} using \S+ \(\w+\)/g, "");
+}
+
+function Activity({ feed }: { feed: readonly PublicFeedRow[] }) {
+  const visible = feed.slice(0, 12);
+  return (
+    <section>
+      <SectionHeading title="Activity" />
+      {visible.length === 0 ? (
+        <p className="border-t border-line py-6 text-sm text-ink-3">No activity yet.</p>
+      ) : (
+        <ul className="divide-y divide-line border-t border-line">
+          {visible.map((msg) => (
+            <li key={msg.id} className="flex gap-4 py-3 text-sm">
+              <span className="w-16 shrink-0 text-ink-3 tabular-nums">
+                <RelativeTime iso={msg.created_at} />
+              </span>
+              <span className="min-w-0 break-words text-ink-2">{cleanFeedBody(msg.body)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function Footer() {
+  return (
+    <footer className="mt-20 border-t border-line">
+      <div className="mx-auto flex max-w-6xl flex-col gap-3 px-5 py-8 text-xs text-ink-3 sm:flex-row sm:items-center sm:justify-between sm:px-8">
+        <div className="flex items-center gap-3">
+          <img src="/neon-logo.svg" alt="Neon" className="h-4 opacity-80" />
+          <span>Runs on Neon Functions, Lakebase Postgres, AI Gateway, and Realtime, with Vercel Sandboxes.</span>
+        </div>
+        <a href={REPO_URL} target="_blank" rel="noreferrer" className="transition-colors hover:text-ink">
+          MIT licensed source
+        </a>
+      </div>
+    </footer>
+  );
 }
 
 function DashboardView({
@@ -82,7 +376,7 @@ function DashboardView({
   ledger,
   tokens,
   feed,
-  realtimeStatus,
+  live,
 }: {
   settings: PublicSettingsRow | undefined;
   components: readonly PublicComponentRow[];
@@ -90,413 +384,29 @@ function DashboardView({
   ledger: readonly PublicLedgerRow[];
   tokens: readonly PublicTokenBucketRow[];
   feed: readonly PublicFeedRow[];
-  realtimeStatus: string;
+  live: boolean;
 }) {
-  const now = Date.now();
-  const dayStart = new Date();
-  dayStart.setUTCHours(0, 0, 0, 0);
-
-  const totalSpendUsd = useMemo(
-    () => tokens.reduce((acc, row) => acc + Number(row.cost_usd || 0), 0),
-    [tokens],
-  );
-  const dailySpendUsd = useMemo(
-    () =>
-      tokens
-        .filter((row) => new Date(row.recorded_at).getTime() >= dayStart.getTime())
-        .reduce((acc, row) => acc + Number(row.cost_usd || 0), 0),
-    [tokens, dayStart],
-  );
-  const rollingInputTpm = useMemo(
-    () =>
-      tokens
-        .filter((row) => now - new Date(row.recorded_at).getTime() <= 60_000)
-        .reduce((acc, row) => acc + Number(row.input_tokens || 0), 0),
-    [tokens, now],
-  );
-
-  const runningRuns = runs.filter((r) => r.status === "running" || r.status === "queued");
-  const discoveryCount = runs.filter((r) => r.stage === "discovery").length;
-  const verificationCount = runs.filter((r) => r.stage === "verification").length;
-  const completedComponents = components.filter((c) => c.status === "completed").length;
-
-  const confirmedCount = ledger.filter((f) => f.status === "confirmed_report").length;
-  const verifyingCount = ledger.filter((f) => f.status === "verifying").length;
-  const mediumLoggedCount = ledger.filter((f) => f.status === "logged_medium").length;
-  const rejectedNoiseCount = ledger.filter((f) => f.status === "rejected").length;
-  const totalBudgetUsd = Number(settings?.total_budget_usd ?? 50_000);
-  const dailyBudgetUsd = Number(settings?.daily_budget_usd ?? 1_500);
-  const tpmCeiling = Number(settings?.tpm_input_ceiling ?? 480_000);
-  const spendPercent = Math.min(100, (totalSpendUsd / Math.max(1, totalBudgetUsd)) * 100);
-  const tpmPercent = Math.min(100, (rollingInputTpm / Math.max(1, tpmCeiling)) * 100);
-
-  const isLive = realtimeStatus === "ready" || realtimeStatus === "live" || realtimeStatus === "connected";
+  const componentNames = useMemo(() => new Map(components.map((c) => [c.id, c.name])), [components]);
 
   return (
     <div className="min-h-screen">
-      {/* Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-[#1d222e] bg-[#090a0d]/85 backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-3.5 sm:px-8">
-          <div className="flex items-center gap-3.5">
-            <img src="/neon-logomark.svg" alt="Neon" className="h-7 w-7" />
-            <div className="flex items-center gap-2.5">
-              <span className="font-mono text-base font-semibold tracking-tight text-white">
-                pg-sentinel
-              </span>
-              <span className="hidden rounded-full border border-[#1d222e] bg-[#0f1117] px-2.5 py-0.5 font-mono text-xs text-[#98a2b3] sm:inline-flex">
-                PostgreSQL Security Factory
-              </span>
+      <Header live={live} />
+      <main className="mx-auto max-w-6xl px-5 sm:px-8">
+        <Hero settings={settings} latestRun={runs[0]} />
+        <Stats settings={settings} components={components} runs={runs} ledger={ledger} tokens={tokens} />
+        <div className="mt-14 space-y-14">
+          <ComponentsTable components={components} />
+          <div className="grid gap-14 lg:grid-cols-12 lg:gap-10">
+            <div className="lg:col-span-7">
+              <RunsTable runs={runs} componentNames={componentNames} />
             </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3 text-xs">
-            <div className="inline-flex items-center gap-2 rounded-full border border-[#1d222e] bg-[#0f1117] px-3 py-1.5 font-mono text-[#c5cedb]">
-              <GitBranch className="h-3.5 w-3.5 text-[#00e599]" />
-              <span>{settings?.target_repo ?? "postgres/postgres"}</span>
-              <span className="text-[#667085]">@</span>
-              <span className="text-[#00e599]">
-                {settings?.last_commit_sha ? settings.last_commit_sha.slice(0, 10) : "master"}
-              </span>
+            <div className="lg:col-span-5">
+              <Activity feed={feed} />
             </div>
-
-            <div
-              className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 font-mono ${
-                isLive
-                  ? "border-[#00e599]/35 bg-[#00e599]/10 text-[#00e599]"
-                  : "border-[#2a3242] bg-[#0f1117] text-[#98a2b3]"
-              }`}
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  isLive ? "bg-[#00e599] live-pulse" : "bg-amber-400"
-                }`}
-              />
-              <span>{isLive ? "Neon Realtime live" : `Sync: ${realtimeStatus}`}</span>
-            </div>
-
-            <a
-              href="https://github.com/neon-solutions/pg-sentinel"
-              target="_blank"
-              rel="noreferrer"
-              className="rounded-full border border-[#2a3242] bg-[#141821] px-3 py-1.5 font-mono text-[#e4e7ec] transition-colors hover:border-[#00e599]/60 hover:text-[#00e599]"
-            >
-              GitHub
-            </a>
           </div>
         </div>
-      </header>
-
-      <main className="mx-auto max-w-7xl space-y-8 px-5 py-8 sm:px-8">
-        {/* Title & Disclosure Banner */}
-        <section className="flex flex-col justify-between gap-5 border-b border-[#1d222e] pb-7 lg:flex-row lg:items-end">
-          <div className="max-w-3xl space-y-2.5">
-            <h1 className="text-2xl font-semibold tracking-tight text-white sm:text-3xl">
-              Continuous security auditing for PostgreSQL master
-            </h1>
-            <p className="text-sm leading-relaxed text-[#98a2b3]">
-              An autonomous software factory running on Neon Functions, Lakebase Postgres, Neon AI
-              Gateway (<span className="font-mono text-[#e4e7ec]">gemini-4-neon</span> high
-              thinking), and Vercel Enterprise Sandboxes. Every major discovery from{" "}
-              <span className="font-mono text-[#e4e7ec]">deepsec</span> must clear a 4-agent
-              verification quorum before reaching private human review.
-            </p>
-          </div>
-
-          <div className="flex items-start gap-3 rounded-xl border border-[#00e599]/25 bg-[#00e599]/[0.05] px-4 py-3 text-xs text-[#c5cedb] lg:max-w-sm">
-            <Lock className="mt-0.5 h-4 w-4 shrink-0 text-[#00e599]" />
-            <p className="leading-relaxed">
-              <strong className="font-medium text-white">Responsible disclosure active.</strong>{" "}
-              This public dashboard displays aggregate counts only. Candidate details, file paths,
-              and verification reports remain private until reviewed and coordinated with the
-              PostgreSQL Security Team.
-            </p>
-          </div>
-        </section>
-
-        {/* 4 Hero KPI Cards */}
-        <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {/* Card 1: Runs */}
-          <div className="rounded-xl border border-[#1d222e] bg-[#0f1117] p-5">
-            <div className="flex items-center justify-between text-xs text-[#98a2b3]">
-              <span>Total audit runs</span>
-              <Activity className="h-4 w-4 text-[#00e599]" />
-            </div>
-            <div className="mt-3 flex items-baseline gap-2.5">
-              <span className="font-mono text-3xl font-semibold text-white">{runs.length}</span>
-              <span className="rounded-full border border-[#00e599]/30 bg-[#00e599]/10 px-2 py-0.5 font-mono text-xs text-[#00e599]">
-                {runningRuns.length} active
-              </span>
-            </div>
-            <div className="mt-3 flex items-center justify-between border-t border-[#1d222e] pt-3 font-mono text-xs text-[#98a2b3]">
-              <span>Stage 1: {discoveryCount}</span>
-              <span>Stage 2 quorum: {verificationCount}</span>
-            </div>
-          </div>
-
-          {/* Card 2: AI Gateway Spend & TPM */}
-          <div className="rounded-xl border border-[#1d222e] bg-[#0f1117] p-5">
-            <div className="flex items-center justify-between text-xs text-[#98a2b3]">
-              <span>AI Gateway spend</span>
-              <Sparkles className="h-4 w-4 text-[#00e599]" />
-            </div>
-            <div className="mt-3 flex items-baseline gap-2">
-              <span className="font-mono text-3xl font-semibold text-white">
-                {formatUsd(totalSpendUsd)}
-              </span>
-              <span className="font-mono text-xs text-[#667085]">
-                / ${totalBudgetUsd.toLocaleString("en-US")}
-              </span>
-            </div>
-            <div className="mt-3 space-y-2 border-t border-[#1d222e] pt-3">
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1d222e]">
-                <div
-                  className="h-full rounded-full bg-[#00e599] transition-all"
-                  style={{ width: `${Math.max(spendPercent, totalSpendUsd > 0 ? 1 : 0)}%` }}
-                />
-              </div>
-              <div className="flex items-center justify-between font-mono text-[11px] text-[#98a2b3]">
-                <span>Today: {formatUsd(dailySpendUsd)} / ${dailyBudgetUsd}</span>
-                <span>TPM: {formatTokens(rollingInputTpm)} / {formatTokens(tpmCeiling)}</span>
-              </div>
-            </div>
-          </div>
-
-          {/* Card 3: Component Coverage */}
-          <div className="rounded-xl border border-[#1d222e] bg-[#0f1117] p-5">
-            <div className="flex items-center justify-between text-xs text-[#98a2b3]">
-              <span>Trust boundaries covered</span>
-              <Database className="h-4 w-4 text-sky-400" />
-            </div>
-            <div className="mt-3 flex items-baseline gap-2">
-              <span className="font-mono text-3xl font-semibold text-white">
-                {completedComponents}
-              </span>
-              <span className="font-mono text-sm text-[#667085]">
-                / {components.length || 18} subsystems
-              </span>
-            </div>
-            <div className="mt-3 flex items-center justify-between border-t border-[#1d222e] pt-3 font-mono text-xs text-[#98a2b3]">
-              <span>Status: {settings?.paused ? "Paused" : "Autonomous"}</span>
-              <span>Tick: {formatRelative(settings?.last_tick_at ?? null)}</span>
-            </div>
-          </div>
-
-          {/* Card 4: Potential Vulnerabilities (Counts Only) */}
-          <div className="rounded-xl border border-[#1d222e] bg-[#0f1117] p-5">
-            <div className="flex items-center justify-between text-xs text-[#98a2b3]">
-              <span>Potential findings (counts only)</span>
-              <ShieldAlert className="h-4 w-4 text-rose-400" />
-            </div>
-            <div className="mt-3 flex items-baseline gap-2.5">
-              <span className="font-mono text-3xl font-semibold text-white">
-                {confirmedCount}
-              </span>
-              <span className="text-xs text-[#98a2b3]">confirmed for review</span>
-            </div>
-            <div className="mt-3 grid grid-cols-3 gap-1.5 border-t border-[#1d222e] pt-3 font-mono text-[11px]">
-              <div className="text-amber-300">{verifyingCount} verifying</div>
-              <div className="text-[#98a2b3]">{mediumLoggedCount} medium</div>
-              <div className="text-[#667085]">{rejectedNoiseCount} filtered</div>
-            </div>
-          </div>
-        </section>
-
-        {/* TPM Headroom Bar */}
-        <section className="rounded-xl border border-[#1d222e] bg-[#0f1117] px-5 py-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 text-xs text-[#c5cedb]">
-              <Cpu className="h-4 w-4 text-[#00e599]" />
-              <span>
-                Neon AI Gateway verified tier headroom (600k input TPM model cap, 480k soft launch
-                ceiling)
-              </span>
-            </div>
-            <span className="font-mono text-xs text-[#00e599]">
-              {formatTokens(rollingInputTpm)} / {formatTokens(tpmCeiling)} rolling 60s input tokens (
-              {tpmPercent.toFixed(1)}%)
-            </span>
-          </div>
-          <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[#1d222e]">
-            <div
-              className={`h-full rounded-full transition-all ${
-                tpmPercent > 85 ? "bg-rose-400" : tpmPercent > 60 ? "bg-amber-400" : "bg-[#00e599]"
-              }`}
-              style={{ width: `${Math.max(tpmPercent, rollingInputTpm > 0 ? 1.5 : 0)}%` }}
-            />
-          </div>
-        </section>
-
-        {/* 18-Component PostgreSQL Trust-Boundary Matrix */}
-        <section className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-lg font-semibold text-white">
-                PostgreSQL trust-boundary partition
-              </h2>
-              <p className="text-xs text-[#98a2b3]">
-                First-principles decomposition of postgres/postgres master into 18 auditable
-                subsystems ordered by attacker exposure.
-              </p>
-            </div>
-            <span className="font-mono text-xs text-[#98a2b3]">
-              Live rows from <span className="text-[#00e599]">pg_components</span>
-            </span>
-          </div>
-
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {components.map((comp) => (
-              <div
-                key={comp.id}
-                className="flex flex-col justify-between rounded-xl border border-[#1d222e] bg-[#0f1117] p-4 transition-colors hover:border-[#2a3242]"
-              >
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-xs text-[#667085]">
-                      P{comp.priority} · {comp.id}
-                    </span>
-                    <span
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[11px] ${statusPillClasses(
-                        comp.status,
-                      )}`}
-                    >
-                      {(comp.status === "scanning" || comp.status === "verifying") && (
-                        <span className="h-1.5 w-1.5 rounded-full bg-current live-pulse" />
-                      )}
-                      {comp.status}
-                    </span>
-                  </div>
-                  <h3 className="text-sm font-medium text-white">{comp.name}</h3>
-                  <p className="line-clamp-2 text-xs leading-relaxed text-[#98a2b3]">
-                    {comp.trust_boundary}
-                  </p>
-                </div>
-
-                <div className="mt-3.5 flex items-center justify-between border-t border-[#1d222e] pt-2.5 font-mono text-[11px] text-[#667085]">
-                  <span>{comp.runs_count} runs</span>
-                  <span>{formatUsd(Number(comp.total_spend_usd || 0))}</span>
-                  <span>{formatRelative(comp.last_scanned_at)}</span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        {/* Live Runs + Message-Layer Feed */}
-        <section className="grid gap-6 lg:grid-cols-12">
-          {/* Left: Audit Runs */}
-          <div className="space-y-3 lg:col-span-7">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Terminal className="h-4 w-4 text-[#00e599]" />
-                <h2 className="text-base font-semibold text-white">Live audit runs</h2>
-              </div>
-              <span className="font-mono text-xs text-[#667085]">
-                Vercel Enterprise Sandboxes
-              </span>
-            </div>
-
-            <div className="overflow-hidden rounded-xl border border-[#1d222e] bg-[#0f1117]">
-              {runs.length === 0 ? (
-                <div className="px-5 py-12 text-center text-sm text-[#98a2b3]">
-                  Factory is standing by for the next scheduled discovery tick on{" "}
-                  <span className="font-mono text-white">postgres/postgres@master</span>.
-                </div>
-              ) : (
-                <div className="divide-y divide-[#1d222e]">
-                  {runs.map((run) => (
-                    <div key={run.id} className="space-y-1.5 px-4 py-3.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px] ${statusPillClasses(
-                              run.status,
-                            )}`}
-                          >
-                            {run.status === "running" && (
-                              <span className="h-1.5 w-1.5 rounded-full bg-current live-pulse" />
-                            )}
-                            {run.status}
-                          </span>
-                          <span className="font-mono text-xs font-medium text-white">
-                            {run.component_id}
-                          </span>
-                          <span className="rounded bg-[#141821] px-1.5 py-0.5 font-mono text-[11px] text-[#98a2b3]">
-                            {run.stage === "discovery"
-                              ? `stage 1 · ${run.engine}`
-                              : `stage 2 · slot ${run.verifier_slot}/4 (${run.engine})`}
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-3 font-mono text-[11px] text-[#98a2b3]">
-                          <span>{formatTokens(run.input_tokens + run.output_tokens)} tok</span>
-                          <span className="text-[#00e599]">{formatUsd(Number(run.cost_usd || 0))}</span>
-                          <span className="text-[#667085]">{formatRelative(run.created_at)}</span>
-                        </div>
-                      </div>
-
-                      {run.summary && (
-                        <p className="text-xs leading-relaxed text-[#98a2b3]">{run.summary}</p>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Right: Sanitized message-layer Bus */}
-          <div className="space-y-3 lg:col-span-5">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <MessageSquare className="h-4 w-4 text-sky-400" />
-                <h2 className="text-base font-semibold text-white">
-                  message-layer event bus
-                </h2>
-              </div>
-              <span className="font-mono text-xs text-[#667085]">public channels only</span>
-            </div>
-
-            <div className="overflow-hidden rounded-xl border border-[#1d222e] bg-[#0f1117]">
-              {feed.length === 0 ? (
-                <div className="px-5 py-12 text-center text-sm text-[#98a2b3]">
-                  No public channel messages yet. Orchestrator, deepsec, and verification agents
-                  stream operational telemetry here.
-                </div>
-              ) : (
-                <div className="max-h-[540px] divide-y divide-[#1d222e] overflow-y-auto">
-                  {feed.map((msg) => (
-                    <div key={msg.id} className="space-y-1 px-4 py-3">
-                      <div className="flex items-center justify-between font-mono text-[11px]">
-                        <div className="flex items-center gap-2">
-                          <span className="text-[#00e599]">{msg.channel}</span>
-                          <span className="text-[#98a2b3]">{msg.actor}</span>
-                        </div>
-                        <span className="text-[#667085]">{formatRelative(msg.created_at)}</span>
-                      </div>
-                      <p className="text-xs leading-relaxed text-[#d0d5dd]">{msg.body}</p>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </section>
-
-        {/* Architecture & Responsible Disclosure Footer */}
-        <footer className="flex flex-col justify-between gap-4 border-t border-[#1d222e] pt-6 text-xs text-[#667085] sm:flex-row sm:items-center">
-          <div className="flex items-center gap-3">
-            <img src="/neon-logo.svg" alt="Neon" className="h-5 opacity-90" />
-            <span>
-              Powered by Neon Functions, Lakebase Postgres, Neon AI Gateway, Neon Realtime, and
-              Vercel Sandboxes.
-            </span>
-          </div>
-          <div className="flex items-center gap-2 font-mono text-[#98a2b3]">
-            <ShieldCheck className="h-4 w-4 text-[#00e599]" />
-            <span>4-agent verification quorum · zero public exploit disclosure</span>
-          </div>
-        </footer>
       </main>
+      <Footer />
     </div>
   );
 }
@@ -542,11 +452,6 @@ function LiveDashboardInner({
     refreshQuery: refreshKey("feed"),
   });
 
-  const realtimeStatus =
-    runsQuery.status === "live" || componentsQuery.status === "live"
-      ? "live"
-      : runsQuery.status;
-
   return (
     <DashboardView
       settings={(settingsQuery.data ?? initial.settings)[0]}
@@ -555,7 +460,7 @@ function LiveDashboardInner({
       ledger={ledgerQuery.data ?? initial.ledger}
       tokens={tokensQuery.data ?? initial.tokens}
       feed={feedQuery.data ?? initial.feed}
-      realtimeStatus={realtimeStatus}
+      live={runsQuery.status === "live" || componentsQuery.status === "live"}
     />
   );
 }
@@ -575,7 +480,7 @@ export function RealtimeDashboard({ realtimeUrl, sealed, initial }: Props) {
         ledger={initial.ledger}
         tokens={initial.tokens}
         feed={initial.feed}
-        realtimeStatus="ssr-snapshot"
+        live={false}
       />
     );
   }
