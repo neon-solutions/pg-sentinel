@@ -138,7 +138,7 @@ export DEBIAN_FRONTEND=noninteractive
 echo "[pg-sentinel] Installing the build toolchain"
 sudo -n sed -i "s|http://|https://|g" /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
 sudo -n apt-get update -qq
-sudo -n apt-get install -y -qq build-essential bison flex >/dev/null
+sudo -n apt-get install -y -qq build-essential bison flex pkg-config libssl-dev zlib1g-dev libxml2-dev uuid-dev >/dev/null
 
 cp /tmp/config/models.json ~/.pi/agent/models.json
 export PI_CODING_AGENT_DIR="$HOME/.pi/agent"
@@ -152,9 +152,12 @@ ${checkoutCommands(input.repo, input.commitSha, 1)}
 
 echo "[pg-sentinel] Building PostgreSQL (assertions enabled)"
 cd /tmp/postgres
-./configure --prefix=/tmp/pgsql --without-readline --without-zlib --without-icu --enable-debug --enable-cassert >/tmp/out/configure.log 2>&1
+# SSL, zlib, libxml, and uuid are in so TLS, XML, and the contrib modules can be reproduced too.
+./configure --prefix=/tmp/pgsql --without-readline --without-icu --with-zlib --with-ssl=openssl --with-libxml --with-libuuid --enable-debug --enable-cassert >/tmp/out/configure.log 2>&1
 make -j4 -s >/tmp/out/make.log 2>&1
 make install -s >/tmp/out/install.log 2>&1
+make -C contrib -j4 -s >/tmp/out/make-contrib.log 2>&1 || echo "[pg-sentinel] contrib build incomplete; continuing with the core server"
+make -C contrib install -s >>/tmp/out/make-contrib.log 2>&1 || echo "[pg-sentinel] contrib install incomplete; continuing with the core server"
 
 echo "[pg-sentinel] Starting a socket-only PostgreSQL instance"
 /tmp/pgsql/bin/initdb -D /tmp/pgdata -U postgres --auth=trust >/tmp/out/initdb.log 2>&1

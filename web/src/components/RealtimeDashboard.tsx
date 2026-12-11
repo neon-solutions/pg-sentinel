@@ -230,7 +230,6 @@ function Stats({
         label="Reproduced in sandbox"
         value={String(exploited)}
         detail="of the confirmed"
-        className="col-span-2 lg:col-span-1"
       />
     </section>
   );
