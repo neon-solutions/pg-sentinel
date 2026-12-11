@@ -49,6 +49,7 @@ Environment:
 Rules:
 - Reproduce only against the local instance. Everything you create stays in this sandbox.
 - Work the claim: craft the SQL sequence, client input, or configuration the call chain needs, run it, and observe the server. Iterate while time remains.
+- You are connected as superuser \`postgres\`, but a superuser-only reproduction proves nothing: the static quorum already required non-superuser reachability. Create the unprivileged role the claim needs, grant it only what the claim assumes, and run the attempt through it.
 - \`exploited\` requires observed server behavior proving the claim: a backend crash or hang you triggered, memory corruption evidence, an authentication/authorization bypass, or data crossing an RLS/ACL boundary. A plain error message or an expected rejection is \`not_reproduced\`.
 - If you cannot attempt the reproduction, answer \`refused\`; if you ran out of ideas or time without a verdict, answer \`inconclusive\`.
 - Output ONLY a single JSON object (no markdown fences, no trailing commentary):
