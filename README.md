@@ -1,0 +1,71 @@
+# pg-sentinel
+
+An open-source, autonomous security audit factory for `postgres/postgres` (`master`).
+
+`pg-sentinel` partitions the PostgreSQL source tree into 18 trust-boundary and data-flow subsystems, runs continuous defensive source-code audits with [`deepsec`](https://www.npmjs.com/package/deepsec) and [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) powered by Neon AI Gateway (`gemini-4-neon`, high thinking), coordinates runs through an embedded [`message-layer`](https://www.npmjs.com/package/message-layer) audit bus, and streams sanitized telemetry live to a public Next.js dashboard via Neon Realtime.
+
+## Anti-noise 2-stage pipeline
+
+1. **First-principles PostgreSQL partitioning (`factory/src/components.ts`)**  
+   Divides `postgres/postgres` `master` into 18 subsystems ranked by attacker exposure (wire protocol & authentication, SQL parser & planner, row-level security & ACL enforcement, PL executors, TLS/crypto, logical replication, TOAST & varlena, WAL recovery, catalog & extension loading, contrib modules, and more).
+2. **Stage 1: Discovery (`deepsec` + Neon AI Gateway)**  
+   Each component runs inside an ephemeral Vercel Sandbox with strict host egress allowlisting. Findings below `medium` are discarded. `medium` findings are logged quietly without triggering escalation. Only `high` and `critical` findings advance to Stage 2.
+3. **Stage 2: 4-Agent Verification Quorum (2 `deepsec` + 2 `pi`)**  
+   Every `high` or `critical` candidate is independently audited across 4 isolated sandboxes by skeptical verifiers (2 `deepsec` slots + 2 independent `pi` slots, with automatic fallback to `pi` when a candidate cannot be targeted by `deepsec`). A finding becomes a private review report only when at least 3 of 4 agents confirm it, zero agents reject it, average confidence is at least 0.75, and the path is reachable without superuser privileges.
+
+## Architecture
+
+| Layer | Implementation |
+|---|---|
+| Orchestrator & Cron | Neon Function (`factory/src/index.ts`) + `* * * * *` Neon Trigger (`neon.ts`) |
+| Persistence | Lakebase Postgres (`factory/src/db.ts`) with strict separation between public counters and private findings/reports |
+| Agent Communication | Embedded `message-layer` on Postgres (`/ml/v1/*`) with public operational channels (`#factory-control`, `#scan-runs`, `#verification`) and private `#escalations` |
+| LLM Inference | Neon AI Gateway (`gemini-4-neon`, high thinking) with rolling 60-second input TPM gating (`480k` ceiling inside the `600k` verified model cap) and daily/total USD caps |
+| Execution Sandboxes | Vercel Enterprise Sandboxes (`@vercel/sandbox`) brokered via `POST /api/internal/sandbox` using `VERCEL_OIDC_TOKEN` |
+| Live Dashboard | Next.js 16 + Tailwind CSS + Neon Realtime (`web/`) showing run counts, AI Gateway spend, TPM headroom, component matrix, and aggregate counts only |
+
+## Responsible disclosure
+
+`pg-sentinel` performs defensive static source-code analysis only. It does not generate exploit scripts, weaponized payloads, or crash proofs-of-concept.
+
+The public dashboard and `/api/public-summary` endpoint expose aggregate counts and sanitized operational telemetry only. Vulnerability titles, file paths, call chains, verification reasoning, and final reports live exclusively in private Postgres tables accessible only through the authenticated `/mcp` endpoint (`list_reports`, `get_report`) for human review and responsible coordination with the PostgreSQL Security Team (`security@postgresql.org`).
+
+## Operator MCP interface
+
+Connect any MCP client to `<NEON_FUNCTION_URL>/mcp` with `Authorization: Bearer <FACTORY_TOKEN>`:
+
+```text
+get_budget_status   Inspect AI Gateway spend, rolling 60s TPM, and aggregate counts
+list_components     List all 18 PostgreSQL trust-boundary components and status
+list_runs           List recent discovery and 4-agent verification runs
+get_run             Inspect one run including live sandbox log tail
+trigger_component   Start a Stage 1 deepsec scan on a specific component ID
+list_reports        [PRIVATE] List quorum-confirmed high/critical reports
+get_report          [PRIVATE] Read the full markdown report for human review
+pause_factory       Pause scheduling of new runs
+resume_factory      Resume autonomous scheduling
+run_tick            Execute one orchestration tick immediately
+```
+
+## Self-hosting
+
+1. Link a Neon project and deploy the factory:
+
+```bash
+npm install
+cp .env.example .env.prod
+# Set FACTORY_TOKEN and SANDBOX_BROKER_URL in .env.prod
+neon link --project-id <your-neon-project-id>
+neon deploy --yes --env .env.prod
+```
+
+2. Deploy `web/` to Vercel (with `DATABASE_URL`, `NEON_REALTIME_URL`, `NEXT_PUBLIC_NEON_REALTIME_URL`, `NEON_REALTIME_SECRET`, and `FACTORY_TOKEN` configured).
+
+3. Verify the factory health and tests:
+
+```bash
+npm run typecheck
+npm test
+npm --prefix web run typecheck
+npm --prefix web run build
+```

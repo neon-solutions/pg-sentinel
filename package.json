@@ -1,0 +1,36 @@
+{
+  "name": "pg-sentinel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Open-source PostgreSQL security audit software factory built on Neon Functions, Lakebase Postgres, Neon AI Gateway, Neon Realtime, message-layer, and deepsec",
+  "license": "Apache-2.0",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "dev": "neon dev",
+    "deploy": "neon deploy --profile dbx --env .env.prod",
+    "web:dev": "npm --prefix web run dev",
+    "web:build": "npm --prefix web run build",
+    "web:typecheck": "npm --prefix web run typecheck"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
+    "@neon/functions": "^0.11.0",
+    "message-layer": "^0.1.0",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@neon/config": "^1.14.16",
+    "@types/node": "^24.10.1",
+    "@types/pg": "^8.23.1",
+    "dotenv": "^17.2.3",
+    "tsx": "^4.20.3",
+    "typescript": "^5.9.3",
+    "vitest": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=22.18"
+  }
+}

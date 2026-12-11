@@ -1,0 +1,148 @@
+import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
+import { z } from "zod";
+import * as db from "./db.ts";
+import { postFactoryMessage } from "./messaging.ts";
+import { tick, triggerComponentScan } from "./pipeline.ts";
+import { readSandboxLog } from "./sandbox.ts";
+
+const json = (payload: unknown) => ({
+  content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
+});
+
+function buildServer(): McpServer {
+  const mcp = new McpServer({ name: "pg-sentinel", version: "0.1.0" });
+
+  mcp.registerTool(
+    "get_budget_status",
+    {
+      description:
+        "Inspect AI Gateway spend, rolling 60s TPM rate, factory settings, and aggregate run/finding counts.",
+      inputSchema: z.object({}),
+    },
+    async () => json(await db.getPublicSummary()),
+  );
+
+  mcp.registerTool(
+    "list_components",
+    {
+      description:
+        "List all 18 PostgreSQL master trust-boundary components, their priority, status, runs count, and spend.",
+      inputSchema: z.object({}),
+    },
+    async () => json(await db.listComponents()),
+  );
+
+  mcp.registerTool(
+    "list_runs",
+    {
+      description: "List recent discovery and 4-agent verification runs.",
+      inputSchema: z.object({
+        limit: z.number().int().min(1).max(100).default(25),
+      }),
+    },
+    async ({ limit }) => json(await db.recentRuns(limit)),
+  );
+
+  mcp.registerTool(
+    "get_run",
+    {
+      description: "Inspect a single audit run, including the tail of its live sandbox log if running.",
+      inputSchema: z.object({ id: z.string().min(1) }),
+    },
+    async ({ id }) => {
+      const run = await db.getRun(id);
+      if (!run) return { ...json({ error: `No run ${id}` }), isError: true };
+      const log =
+        run.status === "running" && run.sandbox_id
+          ? await readSandboxLog(run.sandbox_id).catch(() => "")
+          : undefined;
+      return json({ ...run, log });
+    },
+  );
+
+  mcp.registerTool(
+    "trigger_component",
+    {
+      description: "Manually start a Stage 1 deepsec discovery scan on a specific Postgres component.",
+      inputSchema: z.object({ componentId: z.string().min(1) }),
+    },
+    async ({ componentId }) => json(await triggerComponentScan(componentId)),
+  );
+
+  mcp.registerTool(
+    "list_reports",
+    {
+      description:
+        "PRIVATE: List confirmed high/critical security reports that passed the 4-agent verification quorum and await human review.",
+      inputSchema: z.object({
+        limit: z.number().int().min(1).max(100).default(25),
+      }),
+    },
+    async ({ limit }) => json(await db.listReports(limit)),
+  );
+
+  mcp.registerTool(
+    "get_report",
+    {
+      description:
+        "PRIVATE: Read the full markdown report for a confirmed security report awaiting human review and responsible disclosure.",
+      inputSchema: z.object({ id: z.string().min(1) }),
+    },
+    async ({ id }) => {
+      const report = await db.getReport(id);
+      if (!report) return { ...json({ error: `No report ${id}` }), isError: true };
+      return json(report);
+    },
+  );
+
+  mcp.registerTool(
+    "pause_factory",
+    {
+      description: "Pause scheduling of new discovery and verification runs (running sandboxes finish cleanly).",
+      inputSchema: z.object({}),
+    },
+    async () => {
+      const settings = await db.setPaused(true);
+      await postFactoryMessage({
+        channel: "factory-control",
+        actor: "reviewer",
+        kind: "factory_paused",
+        text: "Factory scheduling paused via MCP.",
+      });
+      return json(settings);
+    },
+  );
+
+  mcp.registerTool(
+    "resume_factory",
+    {
+      description: "Resume scheduling of discovery and verification runs.",
+      inputSchema: z.object({}),
+    },
+    async () => {
+      const settings = await db.setPaused(false);
+      await postFactoryMessage({
+        channel: "factory-control",
+        actor: "reviewer",
+        kind: "factory_resumed",
+        text: "Factory scheduling resumed via MCP.",
+      });
+      return json(settings);
+    },
+  );
+
+  mcp.registerTool(
+    "run_tick",
+    {
+      description: "Manually trigger one factory orchestration tick immediately.",
+      inputSchema: z.object({}),
+    },
+    async () => json(await tick()),
+  );
+
+  return mcp;
+}
+
+export const mcpHandler = createMcpHandler(buildServer, {
+  onerror: (error) => console.error("[mcp]", error),
+});

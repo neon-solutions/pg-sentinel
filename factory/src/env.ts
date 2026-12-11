@@ -1,0 +1,33 @@
+import { z } from "zod";
+
+const envSchema = z.object({
+  DATABASE_URL: z.string().min(1),
+  DATABASE_URL_UNPOOLED: z.string().min(1).optional(),
+  NEON_AI_GATEWAY_BASE_URL: z.string().url(),
+  NEON_AI_GATEWAY_TOKEN: z.string().min(1),
+  FACTORY_TOKEN: z.string().min(16),
+  SANDBOX_BROKER_URL: z.string().url().optional(),
+  VERCEL_TOKEN: z.string().min(1).optional(),
+  VERCEL_TEAM_ID: z.string().min(1).optional(),
+  VERCEL_PROJECT_ID: z.string().min(1).optional(),
+  TARGET_REPO: z
+    .string()
+    .regex(/^[\w.-]+\/[\w.-]+$/, "TARGET_REPO must be owner/repo")
+    .default("postgres/postgres"),
+  TARGET_BRANCH: z.string().min(1).default("master"),
+  AI_MODEL: z.string().min(1).default("gemini-4-neon"),
+  AI_THINKING_LEVEL: z.enum(["minimal", "low", "medium", "high", "xhigh"]).default("high"),
+  MAX_CONCURRENT_RUNS: z.coerce.number().int().min(1).max(8).default(2),
+  TPM_INPUT_CEILING: z.coerce.number().int().min(50_000).max(1_200_000).default(450_000),
+  DAILY_BUDGET_USD: z.coerce.number().positive().default(500),
+  TOTAL_BUDGET_USD: z.coerce.number().positive().default(50_000),
+});
+
+export type FactoryEnv = z.infer<typeof envSchema>;
+
+let cachedEnv: FactoryEnv | undefined;
+
+export function getEnv(): FactoryEnv {
+  cachedEnv ??= envSchema.parse(process.env);
+  return cachedEnv;
+}

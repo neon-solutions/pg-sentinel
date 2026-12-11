@@ -1,0 +1,944 @@
+import { attachDatabasePool } from "@neon/functions";
+import { randomUUID } from "node:crypto";
+import { Pool } from "pg";
+import { PG_COMPONENTS, type PostgresComponent } from "./components.ts";
+import { getEnv } from "./env.ts";
+
+let sharedPool: Pool | undefined;
+let schemaReady: Promise<void> | undefined;
+
+export function getPool(): Pool {
+  if (!sharedPool) {
+    const env = getEnv();
+    sharedPool = new Pool({
+      connectionString: env.DATABASE_URL,
+      max: 5,
+      connectionTimeoutMillis: 10_000,
+      query_timeout: 15_000,
+    });
+    attachDatabasePool(sharedPool);
+  }
+  return sharedPool;
+}
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS factory_settings (
+  id integer PRIMARY KEY CHECK (id = 1),
+  paused boolean NOT NULL DEFAULT false,
+  target_repo text NOT NULL DEFAULT 'postgres/postgres',
+  target_branch text NOT NULL DEFAULT 'master',
+  last_commit_sha text,
+  model text NOT NULL DEFAULT 'gemini-4-neon',
+  thinking_level text NOT NULL DEFAULT 'high',
+  daily_budget_usd numeric(12,4) NOT NULL DEFAULT 500,
+  total_budget_usd numeric(12,4) NOT NULL DEFAULT 50000,
+  tpm_input_ceiling integer NOT NULL DEFAULT 450000,
+  last_tick_at timestamptz,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS pg_components (
+  id text PRIMARY KEY,
+  name text NOT NULL,
+  layer text NOT NULL,
+  priority integer NOT NULL,
+  paths jsonb NOT NULL DEFAULT '[]',
+  trust_boundary text NOT NULL,
+  status text NOT NULL DEFAULT 'queued',
+  last_commit_sha text,
+  last_scanned_at timestamptz,
+  runs_count integer NOT NULL DEFAULT 0,
+  spend_usd numeric(12,4) NOT NULL DEFAULT 0,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS audit_runs (
+  id text PRIMARY KEY,
+  component_id text NOT NULL REFERENCES pg_components(id),
+  finding_id text,
+  stage text NOT NULL,
+  engine text NOT NULL,
+  verifier_slot integer,
+  model text NOT NULL,
+  thinking_level text NOT NULL,
+  commit_sha text NOT NULL,
+  status text NOT NULL DEFAULT 'running',
+  sandbox_id text,
+  sandbox_provider text NOT NULL DEFAULT 'vercel',
+  input_tokens bigint NOT NULL DEFAULT 0,
+  output_tokens bigint NOT NULL DEFAULT 0,
+  cached_input_tokens bigint NOT NULL DEFAULT 0,
+  cost_usd numeric(12,4) NOT NULL DEFAULT 0,
+  findings_raw_count integer NOT NULL DEFAULT 0,
+  findings_major_count integer NOT NULL DEFAULT 0,
+  findings_medium_count integer NOT NULL DEFAULT 0,
+  findings_discarded_count integer NOT NULL DEFAULT 0,
+  summary text,
+  error text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  finished_at timestamptz
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_runs_status ON audit_runs (status, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_runs_component ON audit_runs (component_id, created_at DESC);
+
+-- Private findings table: NEVER queried by the public dashboard or Realtime.
+CREATE TABLE IF NOT EXISTS findings (
+  id text PRIMARY KEY,
+  component_id text NOT NULL REFERENCES pg_components(id),
+  discovery_run_id text NOT NULL REFERENCES audit_runs(id),
+  commit_sha text NOT NULL,
+  fingerprint text NOT NULL UNIQUE,
+  severity text NOT NULL,
+  status text NOT NULL,
+  quorum_confirmed integer NOT NULL DEFAULT 0,
+  quorum_rejected integer NOT NULL DEFAULT 0,
+  quorum_total integer NOT NULL DEFAULT 0,
+  title text NOT NULL,
+  file_path text NOT NULL,
+  symbol_name text,
+  summary text NOT NULL,
+  call_chain text,
+  recommended_fix text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Public disclosure-safe projection: holds ONLY counts/status metadata (zero paths, titles, or descriptions).
+CREATE TABLE IF NOT EXISTS public_findings_ledger (
+  id text PRIMARY KEY,
+  component_id text NOT NULL REFERENCES pg_components(id),
+  severity text NOT NULL,
+  status text NOT NULL,
+  quorum_confirmed integer NOT NULL DEFAULT 0,
+  quorum_rejected integer NOT NULL DEFAULT 0,
+  quorum_total integer NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS verification_votes (
+  id text PRIMARY KEY,
+  finding_id text NOT NULL REFERENCES findings(id),
+  run_id text NOT NULL REFERENCES audit_runs(id),
+  slot integer NOT NULL,
+  engine text NOT NULL,
+  verdict text NOT NULL,
+  severity text NOT NULL,
+  confidence numeric(4,3) NOT NULL,
+  superuser_only boolean NOT NULL DEFAULT false,
+  reachable boolean NOT NULL DEFAULT true,
+  reasoning text NOT NULL,
+  verified_call_chain text,
+  recommended_fix text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (finding_id, slot)
+);
+
+-- Private confirmed security reports awaiting human review and responsible disclosure.
+CREATE TABLE IF NOT EXISTS security_reports (
+  id text PRIMARY KEY,
+  finding_id text NOT NULL UNIQUE REFERENCES findings(id),
+  component_id text NOT NULL REFERENCES pg_components(id),
+  commit_sha text NOT NULL,
+  severity text NOT NULL,
+  review_status text NOT NULL DEFAULT 'ready_for_review',
+  quorum_summary text NOT NULL,
+  report_markdown text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS token_ledger (
+  id text PRIMARY KEY,
+  run_id text REFERENCES audit_runs(id),
+  model text NOT NULL,
+  input_tokens bigint NOT NULL DEFAULT 0,
+  output_tokens bigint NOT NULL DEFAULT 0,
+  cached_input_tokens bigint NOT NULL DEFAULT 0,
+  cost_usd numeric(12,4) NOT NULL DEFAULT 0,
+  recorded_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_token_ledger_recorded_at ON token_ledger (recorded_at DESC);
+
+-- Public operational event feed mirrored from non-private message-layer channels.
+CREATE TABLE IF NOT EXISTS factory_feed (
+  id text PRIMARY KEY,
+  channel text NOT NULL,
+  actor text NOT NULL,
+  kind text NOT NULL,
+  body text NOT NULL,
+  ml_message_id text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_factory_feed_created_at ON factory_feed (created_at DESC);
+`;
+
+export async function ensureSchema(): Promise<void> {
+  if (!schemaReady) {
+    schemaReady = (async () => {
+      const pool = getPool();
+      const env = getEnv();
+      await pool.query(SCHEMA_SQL);
+      await pool.query(
+        `INSERT INTO factory_settings (
+           id, paused, target_repo, target_branch, model, thinking_level,
+           daily_budget_usd, total_budget_usd, tpm_input_ceiling
+         )
+         VALUES (1, false, $1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (id) DO NOTHING`,
+        [
+          env.TARGET_REPO,
+          env.TARGET_BRANCH,
+          env.AI_MODEL,
+          env.AI_THINKING_LEVEL,
+          env.DAILY_BUDGET_USD,
+          env.TOTAL_BUDGET_USD,
+          env.TPM_INPUT_CEILING,
+        ],
+      );
+      for (const component of PG_COMPONENTS) {
+        await upsertComponent(pool, component);
+      }
+    })().catch((error) => {
+      schemaReady = undefined;
+      throw error;
+    });
+  }
+  await schemaReady;
+}
+
+async function upsertComponent(pool: Pool, c: PostgresComponent): Promise<void> {
+  await pool.query(
+    `INSERT INTO pg_components (id, name, layer, priority, paths, trust_boundary)
+     VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+     ON CONFLICT (id) DO UPDATE SET
+       name = EXCLUDED.name,
+       layer = EXCLUDED.layer,
+       priority = EXCLUDED.priority,
+       paths = EXCLUDED.paths,
+       trust_boundary = EXCLUDED.trust_boundary`,
+    [c.id, c.name, c.layer, c.priority, JSON.stringify(c.paths), c.trustBoundary],
+  );
+}
+
+export interface FactorySettingsRow {
+  id: number;
+  paused: boolean;
+  target_repo: string;
+  target_branch: string;
+  last_commit_sha: string | null;
+  model: string;
+  thinking_level: string;
+  daily_budget_usd: string;
+  total_budget_usd: string;
+  tpm_input_ceiling: number;
+  last_tick_at: Date | null;
+  updated_at: Date;
+}
+
+export interface ComponentRow {
+  id: string;
+  name: string;
+  layer: string;
+  priority: number;
+  paths: string[];
+  trust_boundary: string;
+  status: string;
+  last_commit_sha: string | null;
+  last_scanned_at: Date | null;
+  runs_count: number;
+  spend_usd: string;
+  updated_at: Date;
+}
+
+export interface AuditRunRow {
+  id: string;
+  component_id: string;
+  finding_id: string | null;
+  stage: "discovery" | "verification";
+  engine: "deepsec" | "pi";
+  verifier_slot: number | null;
+  model: string;
+  thinking_level: string;
+  commit_sha: string;
+  status: "running" | "completing" | "completed" | "failed" | "throttled";
+  sandbox_id: string | null;
+  sandbox_provider: string;
+  input_tokens: string;
+  output_tokens: string;
+  cached_input_tokens: string;
+  cost_usd: string;
+  findings_raw_count: number;
+  findings_major_count: number;
+  findings_medium_count: number;
+  findings_discarded_count: number;
+  summary: string | null;
+  error: string | null;
+  created_at: Date;
+  finished_at: Date | null;
+}
+
+export interface FindingRow {
+  id: string;
+  component_id: string;
+  discovery_run_id: string;
+  commit_sha: string;
+  fingerprint: string;
+  severity: string;
+  status: string;
+  quorum_confirmed: number;
+  quorum_rejected: number;
+  quorum_total: number;
+  title: string;
+  file_path: string;
+  symbol_name: string | null;
+  summary: string;
+  call_chain: string | null;
+  recommended_fix: string | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+export interface SecurityReportRow {
+  id: string;
+  finding_id: string;
+  component_id: string;
+  commit_sha: string;
+  severity: string;
+  review_status: string;
+  quorum_summary: string;
+  report_markdown: string;
+  created_at: Date;
+  updated_at: Date;
+}
+
+export async function getSettings(): Promise<FactorySettingsRow> {
+  await ensureSchema();
+  const { rows } = await getPool().query<FactorySettingsRow>(
+    `SELECT * FROM factory_settings WHERE id = 1`,
+  );
+  if (!rows[0]) throw new Error("factory_settings row missing");
+  return rows[0];
+}
+
+export async function touchTick(commitSha: string | null): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `UPDATE factory_settings
+     SET last_tick_at = now(),
+         last_commit_sha = COALESCE($1, last_commit_sha),
+         updated_at = now()
+     WHERE id = 1`,
+    [commitSha],
+  );
+}
+
+export async function setPaused(paused: boolean): Promise<FactorySettingsRow> {
+  await ensureSchema();
+  const { rows } = await getPool().query<FactorySettingsRow>(
+    `UPDATE factory_settings SET paused = $1, updated_at = now() WHERE id = 1 RETURNING *`,
+    [paused],
+  );
+  return rows[0]!;
+}
+
+export async function listComponents(): Promise<ComponentRow[]> {
+  await ensureSchema();
+  const { rows } = await getPool().query<ComponentRow>(
+    `SELECT * FROM pg_components ORDER BY priority ASC, id ASC`,
+  );
+  return rows;
+}
+
+export async function pickNextComponentForScan(commitSha: string): Promise<ComponentRow | undefined> {
+  await ensureSchema();
+  const { rows } = await getPool().query<ComponentRow>(
+    `SELECT * FROM pg_components
+     WHERE status NOT IN ('scanning', 'paused')
+       AND (last_commit_sha IS NULL OR last_commit_sha <> $1)
+     ORDER BY priority ASC, last_scanned_at ASC NULLS FIRST, id ASC
+     LIMIT 1`,
+    [commitSha],
+  );
+  return rows[0];
+}
+
+export async function setComponentStatus(
+  componentId: string,
+  status: string,
+  opts: { commitSha?: string; scanned?: boolean; spendDeltaUsd?: number; incrementRuns?: boolean } = {},
+): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `UPDATE pg_components
+     SET status = $2,
+         last_commit_sha = COALESCE($3, last_commit_sha),
+         last_scanned_at = CASE WHEN $4 THEN now() ELSE last_scanned_at END,
+         spend_usd = spend_usd + $5,
+         runs_count = runs_count + CASE WHEN $6 THEN 1 ELSE 0 END,
+         updated_at = now()
+     WHERE id = $1`,
+    [
+      componentId,
+      status,
+      opts.commitSha ?? null,
+      opts.scanned ?? false,
+      opts.spendDeltaUsd ?? 0,
+      opts.incrementRuns ?? false,
+    ],
+  );
+}
+
+export async function activeRuns(): Promise<AuditRunRow[]> {
+  await ensureSchema();
+  const { rows } = await getPool().query<AuditRunRow>(
+    `SELECT * FROM audit_runs WHERE status IN ('running', 'completing') ORDER BY created_at ASC`,
+  );
+  return rows;
+}
+
+export async function recentRuns(limit = 30): Promise<AuditRunRow[]> {
+  await ensureSchema();
+  const { rows } = await getPool().query<AuditRunRow>(
+    `SELECT * FROM audit_runs ORDER BY created_at DESC LIMIT $1`,
+    [limit],
+  );
+  return rows;
+}
+
+export async function getRun(id: string): Promise<AuditRunRow | undefined> {
+  await ensureSchema();
+  const { rows } = await getPool().query<AuditRunRow>(
+    `SELECT * FROM audit_runs WHERE id = $1`,
+    [id],
+  );
+  return rows[0];
+}
+
+export async function createRun(input: {
+  id: string;
+  componentId: string;
+  findingId?: string;
+  stage: "discovery" | "verification";
+  engine: "deepsec" | "pi";
+  verifierSlot?: number;
+  model: string;
+  thinkingLevel: string;
+  commitSha: string;
+  summary: string;
+}): Promise<AuditRunRow> {
+  await ensureSchema();
+  const { rows } = await getPool().query<AuditRunRow>(
+    `INSERT INTO audit_runs (
+       id, component_id, finding_id, stage, engine, verifier_slot,
+       model, thinking_level, commit_sha, status, summary
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'running', $10)
+     RETURNING *`,
+    [
+      input.id,
+      input.componentId,
+      input.findingId ?? null,
+      input.stage,
+      input.engine,
+      input.verifierSlot ?? null,
+      input.model,
+      input.thinkingLevel,
+      input.commitSha,
+      input.summary,
+    ],
+  );
+  return rows[0]!;
+}
+
+export async function attachSandbox(runId: string, sandboxId: string): Promise<void> {
+  await ensureSchema();
+  await getPool().query(`UPDATE audit_runs SET sandbox_id = $2 WHERE id = $1`, [runId, sandboxId]);
+}
+
+export async function claimRunForCompletion(runId: string): Promise<boolean> {
+  await ensureSchema();
+  const { rows } = await getPool().query(
+    `UPDATE audit_runs SET status = 'completing' WHERE id = $1 AND status = 'running' RETURNING id`,
+    [runId],
+  );
+  return rows.length === 1;
+}
+
+export async function finishRun(input: {
+  runId: string;
+  status: "completed" | "failed";
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  costUsd: number;
+  findingsRawCount?: number;
+  findingsMajorCount?: number;
+  findingsMediumCount?: number;
+  findingsDiscardedCount?: number;
+  summary: string;
+  error?: string;
+}): Promise<void> {
+  await ensureSchema();
+  const pool = getPool();
+  await pool.query(
+    `UPDATE audit_runs
+     SET status = $2,
+         input_tokens = $3,
+         output_tokens = $4,
+         cached_input_tokens = $5,
+         cost_usd = $6,
+         findings_raw_count = $7,
+         findings_major_count = $8,
+         findings_medium_count = $9,
+         findings_discarded_count = $10,
+         summary = $11,
+         error = $12,
+         finished_at = now()
+     WHERE id = $1`,
+    [
+      input.runId,
+      input.status,
+      input.inputTokens,
+      input.outputTokens,
+      input.cachedInputTokens,
+      input.costUsd,
+      input.findingsRawCount ?? 0,
+      input.findingsMajorCount ?? 0,
+      input.findingsMediumCount ?? 0,
+      input.findingsDiscardedCount ?? 0,
+      input.summary,
+      input.error ?? null,
+    ],
+  );
+
+  if (input.inputTokens > 0 || input.outputTokens > 0 || input.costUsd > 0) {
+    const run = await getRun(input.runId);
+    await pool.query(
+      `INSERT INTO token_ledger (id, run_id, model, input_tokens, output_tokens, cached_input_tokens, cost_usd)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [
+        `tok_${randomUUID().slice(0, 12)}`,
+        input.runId,
+        run?.model ?? getEnv().AI_MODEL,
+        input.inputTokens,
+        input.outputTokens,
+        input.cachedInputTokens,
+        input.costUsd,
+      ],
+    );
+  }
+}
+
+export async function getBudgetMetrics(): Promise<{
+  rollingInputTpm: number;
+  rollingOutputTpm: number;
+  dailySpendUsd: number;
+  totalSpendUsd: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+}> {
+  await ensureSchema();
+  const { rows } = await getPool().query<{
+    rolling_input: string;
+    rolling_output: string;
+    daily_spend: string;
+    total_spend: string;
+    total_input: string;
+    total_output: string;
+  }>(`
+    SELECT
+      COALESCE(SUM(input_tokens) FILTER (WHERE recorded_at >= now() - interval '60 seconds'), 0) AS rolling_input,
+      COALESCE(SUM(output_tokens) FILTER (WHERE recorded_at >= now() - interval '60 seconds'), 0) AS rolling_output,
+      COALESCE(SUM(cost_usd) FILTER (WHERE recorded_at >= date_trunc('day', now())), 0) AS daily_spend,
+      COALESCE(SUM(cost_usd), 0) AS total_spend,
+      COALESCE(SUM(input_tokens), 0) AS total_input,
+      COALESCE(SUM(output_tokens), 0) AS total_output
+    FROM token_ledger
+  `);
+  const row = rows[0]!;
+  return {
+    rollingInputTpm: Number(row.rolling_input),
+    rollingOutputTpm: Number(row.rolling_output),
+    dailySpendUsd: Number(row.daily_spend),
+    totalSpendUsd: Number(row.total_spend),
+    totalInputTokens: Number(row.total_input),
+    totalOutputTokens: Number(row.total_output),
+  };
+}
+
+export async function recordDiscoveryFinding(input: {
+  componentId: string;
+  discoveryRunId: string;
+  commitSha: string;
+  fingerprint: string;
+  severity: "critical" | "high" | "medium";
+  status: "verifying" | "logged_medium";
+  title: string;
+  filePath: string;
+  symbolName: string | null;
+  summary: string;
+  callChain: string | null;
+  recommendedFix: string | null;
+}): Promise<{ id: string; inserted: boolean }> {
+  await ensureSchema();
+  const pool = getPool();
+  const id = `fnd_${randomUUID().slice(0, 12)}`;
+  const { rows } = await pool.query<{ id: string }>(
+    `INSERT INTO findings (
+       id, component_id, discovery_run_id, commit_sha, fingerprint,
+       severity, status, title, file_path, symbol_name, summary, call_chain, recommended_fix
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+     ON CONFLICT (fingerprint) DO NOTHING
+     RETURNING id`,
+    [
+      id,
+      input.componentId,
+      input.discoveryRunId,
+      input.commitSha,
+      input.fingerprint,
+      input.severity,
+      input.status,
+      input.title,
+      input.filePath,
+      input.symbolName,
+      input.summary,
+      input.callChain,
+      input.recommendedFix,
+    ],
+  );
+  if (!rows[0]) {
+    const existing = await pool.query<{ id: string }>(
+      `SELECT id FROM findings WHERE fingerprint = $1`,
+      [input.fingerprint],
+    );
+    return { id: existing.rows[0]!.id, inserted: false };
+  }
+
+  // Mirror ONLY non-sensitive count/status metadata into the public disclosure-safe table.
+  await pool.query(
+    `INSERT INTO public_findings_ledger (id, component_id, severity, status)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (id) DO NOTHING`,
+    [id, input.componentId, input.severity, input.status],
+  );
+  return { id, inserted: true };
+}
+
+export async function nextPendingVerificationSlot(): Promise<
+  { finding: FindingRow; slot: 1 | 2 | 3 | 4; engine: "deepsec" | "pi" } | undefined
+> {
+  await ensureSchema();
+  const pool = getPool();
+  const { rows: verifying } = await pool.query<FindingRow>(
+    `SELECT * FROM findings WHERE status = 'verifying' ORDER BY created_at ASC`,
+  );
+  for (const finding of verifying) {
+    const { rows: existing } = await pool.query<{ verifier_slot: number }>(
+      `SELECT verifier_slot FROM audit_runs
+       WHERE finding_id = $1 AND stage = 'verification' AND status IN ('running', 'completing', 'completed')`,
+      [finding.id],
+    );
+    const taken = new Set(existing.map((r) => r.verifier_slot));
+    const slots: Array<{ slot: 1 | 2 | 3 | 4; engine: "deepsec" | "pi" }> = [
+      { slot: 1, engine: "deepsec" },
+      { slot: 2, engine: "deepsec" },
+      { slot: 3, engine: "pi" },
+      { slot: 4, engine: "pi" },
+    ];
+    for (const candidate of slots) {
+      if (!taken.has(candidate.slot)) {
+        return { finding, slot: candidate.slot, engine: candidate.engine };
+      }
+    }
+  }
+  return undefined;
+}
+
+export async function recordVerificationVote(input: {
+  findingId: string;
+  runId: string;
+  slot: number;
+  engine: "deepsec" | "pi";
+  verdict: "confirmed" | "rejected" | "uncertain";
+  severity: string;
+  confidence: number;
+  superuserOnly: boolean;
+  reachable: boolean;
+  reasoning: string;
+  verifiedCallChain: string | null;
+  recommendedFix: string | null;
+}): Promise<
+  Array<{
+    slot: number;
+    engine: "deepsec" | "pi";
+    verdict: "confirmed" | "rejected" | "uncertain";
+    severity: string;
+    confidence: number;
+    superuser_only: boolean;
+    reachable: boolean;
+    reasoning: string;
+    verified_call_chain: string | null;
+    recommended_fix: string | null;
+  }>
+> {
+  await ensureSchema();
+  const pool = getPool();
+  await pool.query(
+    `INSERT INTO verification_votes (
+       id, finding_id, run_id, slot, engine, verdict, severity, confidence,
+       superuser_only, reachable, reasoning, verified_call_chain, recommended_fix
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+     ON CONFLICT (finding_id, slot) DO UPDATE SET
+       run_id = EXCLUDED.run_id,
+       verdict = EXCLUDED.verdict,
+       severity = EXCLUDED.severity,
+       confidence = EXCLUDED.confidence,
+       superuser_only = EXCLUDED.superuser_only,
+       reachable = EXCLUDED.reachable,
+       reasoning = EXCLUDED.reasoning,
+       verified_call_chain = EXCLUDED.verified_call_chain,
+       recommended_fix = EXCLUDED.recommended_fix`,
+    [
+      `vote_${randomUUID().slice(0, 12)}`,
+      input.findingId,
+      input.runId,
+      input.slot,
+      input.engine,
+      input.verdict,
+      input.severity,
+      input.confidence,
+      input.superuserOnly,
+      input.reachable,
+      input.reasoning,
+      input.verifiedCallChain,
+      input.recommendedFix,
+    ],
+  );
+  const { rows } = await pool.query<{
+    slot: number;
+    engine: "deepsec" | "pi";
+    verdict: "confirmed" | "rejected" | "uncertain";
+    severity: string;
+    confidence: string;
+    superuser_only: boolean;
+    reachable: boolean;
+    reasoning: string;
+    verified_call_chain: string | null;
+    recommended_fix: string | null;
+  }>(`SELECT * FROM verification_votes WHERE finding_id = $1 ORDER BY slot ASC`, [input.findingId]);
+
+  const confirmedCount = rows.filter(
+    (r) => r.verdict === "confirmed" && !r.superuser_only && r.reachable,
+  ).length;
+  const rejectedCount = rows.filter(
+    (r) => r.verdict === "rejected" || r.superuser_only || !r.reachable,
+  ).length;
+
+  await pool.query(
+    `UPDATE findings
+     SET quorum_confirmed = $2, quorum_rejected = $3, quorum_total = $4, updated_at = now()
+     WHERE id = $1`,
+    [input.findingId, confirmedCount, rejectedCount, rows.length],
+  );
+  await pool.query(
+    `UPDATE public_findings_ledger
+     SET quorum_confirmed = $2, quorum_rejected = $3, quorum_total = $4, updated_at = now()
+     WHERE id = $1`,
+    [input.findingId, confirmedCount, rejectedCount, rows.length],
+  );
+
+  return rows.map((r) => ({ ...r, confidence: Number(r.confidence) }));
+}
+
+export async function finalizeFindingStatus(
+  findingId: string,
+  status: "confirmed_report" | "rejected" | "needs_triage",
+  finalSeverity: string,
+): Promise<void> {
+  await ensureSchema();
+  const pool = getPool();
+  await pool.query(
+    `UPDATE findings SET status = $2, severity = $3, updated_at = now() WHERE id = $1`,
+    [findingId, status, finalSeverity],
+  );
+  await pool.query(
+    `UPDATE public_findings_ledger SET status = $2, severity = $3, updated_at = now() WHERE id = $1`,
+    [findingId, status, finalSeverity],
+  );
+}
+
+export async function createSecurityReport(input: {
+  findingId: string;
+  componentId: string;
+  commitSha: string;
+  severity: string;
+  quorumSummary: string;
+  reportMarkdown: string;
+}): Promise<SecurityReportRow> {
+  await ensureSchema();
+  const id = `rpt_${randomUUID().slice(0, 12)}`;
+  const { rows } = await getPool().query<SecurityReportRow>(
+    `INSERT INTO security_reports (
+       id, finding_id, component_id, commit_sha, severity, quorum_summary, report_markdown
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     ON CONFLICT (finding_id) DO UPDATE SET
+       severity = EXCLUDED.severity,
+       quorum_summary = EXCLUDED.quorum_summary,
+       report_markdown = EXCLUDED.report_markdown,
+       updated_at = now()
+     RETURNING *`,
+    [
+      id,
+      input.findingId,
+      input.componentId,
+      input.commitSha,
+      input.severity,
+      input.quorumSummary,
+      input.reportMarkdown,
+    ],
+  );
+  return rows[0]!;
+}
+
+export async function getFindingById(id: string): Promise<FindingRow | undefined> {
+  await ensureSchema();
+  const { rows } = await getPool().query<FindingRow>(`SELECT * FROM findings WHERE id = $1`, [id]);
+  return rows[0];
+}
+
+export async function listReports(limit = 50): Promise<SecurityReportRow[]> {
+  await ensureSchema();
+  const { rows } = await getPool().query<SecurityReportRow>(
+    `SELECT * FROM security_reports ORDER BY created_at DESC LIMIT $1`,
+    [limit],
+  );
+  return rows;
+}
+
+export async function getReport(id: string): Promise<SecurityReportRow | undefined> {
+  await ensureSchema();
+  const { rows } = await getPool().query<SecurityReportRow>(
+    `SELECT * FROM security_reports WHERE id = $1`,
+    [id],
+  );
+  return rows[0];
+}
+
+export async function appendPublicFeed(input: {
+  channel: string;
+  actor: string;
+  kind: string;
+  body: string;
+  mlMessageId?: string;
+}): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `INSERT INTO factory_feed (id, channel, actor, kind, body, ml_message_id)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [
+      `evt_${randomUUID().slice(0, 12)}`,
+      input.channel,
+      input.actor,
+      input.kind,
+      input.body,
+      input.mlMessageId ?? null,
+    ],
+  );
+}
+
+export async function getPublicSummary(): Promise<{
+  settings: {
+    paused: boolean;
+    targetRepo: string;
+    targetBranch: string;
+    lastCommitSha: string | null;
+    model: string;
+    thinkingLevel: string;
+    dailyBudgetUsd: number;
+    totalBudgetUsd: number;
+    tpmInputCeiling: number;
+    lastTickAt: Date | null;
+  };
+  budget: Awaited<ReturnType<typeof getBudgetMetrics>>;
+  counts: {
+    totalRuns: number;
+    runningRuns: number;
+    discoveryRuns: number;
+    verificationRuns: number;
+    confirmedReports: number;
+    verifyingCandidates: number;
+    mediumLogged: number;
+    filteredNoise: number;
+  };
+}> {
+  await ensureSchema();
+  const pool = getPool();
+  const [settings, budget, runAgg, findingAgg] = await Promise.all([
+    getSettings(),
+    getBudgetMetrics(),
+    pool.query<{
+      total: string;
+      running: string;
+      discovery: string;
+      verification: string;
+      discarded: string;
+    }>(`
+      SELECT
+        COUNT(*) AS total,
+        COUNT(*) FILTER (WHERE status IN ('running', 'completing')) AS running,
+        COUNT(*) FILTER (WHERE stage = 'discovery') AS discovery,
+        COUNT(*) FILTER (WHERE stage = 'verification') AS verification,
+        COALESCE(SUM(findings_discarded_count), 0) AS discarded
+      FROM audit_runs
+    `),
+    pool.query<{
+      confirmed: string;
+      verifying: string;
+      medium_logged: string;
+      rejected: string;
+    }>(`
+      SELECT
+        COUNT(*) FILTER (WHERE status = 'confirmed_report') AS confirmed,
+        COUNT(*) FILTER (WHERE status = 'verifying') AS verifying,
+        COUNT(*) FILTER (WHERE status = 'logged_medium') AS medium_logged,
+        COUNT(*) FILTER (WHERE status IN ('rejected', 'needs_triage')) AS rejected
+      FROM public_findings_ledger
+    `),
+  ]);
+
+  const r = runAgg.rows[0]!;
+  const f = findingAgg.rows[0]!;
+
+  return {
+    settings: {
+      paused: settings.paused,
+      targetRepo: settings.target_repo,
+      targetBranch: settings.target_branch,
+      lastCommitSha: settings.last_commit_sha,
+      model: settings.model,
+      thinkingLevel: settings.thinking_level,
+      dailyBudgetUsd: Number(settings.daily_budget_usd),
+      totalBudgetUsd: Number(settings.total_budget_usd),
+      tpmInputCeiling: settings.tpm_input_ceiling,
+      lastTickAt: settings.last_tick_at,
+    },
+    budget,
+    counts: {
+      totalRuns: Number(r.total),
+      runningRuns: Number(r.running),
+      discoveryRuns: Number(r.discovery),
+      verificationRuns: Number(r.verification),
+      confirmedReports: Number(f.confirmed),
+      verifyingCandidates: Number(f.verifying),
+      mediumLogged: Number(f.medium_logged),
+      filteredNoise: Number(r.discarded) + Number(f.rejected),
+    },
+  };
+}

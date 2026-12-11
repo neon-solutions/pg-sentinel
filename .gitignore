@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.next/
+.neon
+.vercel/
+.env
+.env.local
+.env.prod
+.env.*.local
+.deepsec/
+coverage/
+*.tsbuildinfo
+.DS_Store

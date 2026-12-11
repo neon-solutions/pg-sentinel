@@ -1,0 +1,570 @@
+import { createHash, randomUUID } from "node:crypto";
+import { z } from "zod";
+import {
+  classifyDiscoverySeverity,
+  estimateUsdCost,
+  evaluateLaunchGate,
+  evaluateQuorum,
+  type Severity,
+  type VerificationVote,
+} from "./budget.ts";
+import { getComponentById } from "./components.ts";
+import * as db from "./db.ts";
+import { getEnv } from "./env.ts";
+import { postFactoryMessage } from "./messaging.ts";
+import * as sandbox from "./sandbox.ts";
+
+const RUN_TIMEOUT_MS = 50 * 60_000;
+
+const usageSchema = z
+  .object({
+    inputTokens: z.number().nonnegative().default(0),
+    outputTokens: z.number().nonnegative().default(0),
+    cachedInputTokens: z.number().nonnegative().default(0),
+  })
+  .default({ inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 });
+
+const discoveryOutputSchema = z.object({
+  engine: z.string().default("deepsec"),
+  rawCandidatesReviewed: z.number().int().nonnegative().default(0),
+  findings: z
+    .array(
+      z.object({
+        title: z.string().min(1),
+        severity: z.enum(["critical", "high", "medium", "low", "info"]),
+        filePath: z.string().min(1),
+        symbolName: z.string().nullable().optional(),
+        summary: z.string().min(1),
+        callChain: z.string().nullable().optional(),
+        recommendedFix: z.string().nullable().optional(),
+      }),
+    )
+    .default([]),
+  notes: z.string().optional(),
+  usage: usageSchema,
+});
+
+const verificationOutputSchema = z.object({
+  verdict: z.enum(["confirmed", "rejected", "uncertain"]),
+  severity: z.enum(["critical", "high", "medium", "low"]),
+  confidence: z.number().min(0).max(1),
+  superuserOnly: z.boolean().default(false),
+  reachable: z.boolean().default(true),
+  reasoning: z.string().min(1),
+  verifiedCallChain: z.string().nullable().optional(),
+  recommendedFix: z.string().nullable().optional(),
+  usage: usageSchema,
+});
+
+async function fetchTargetCommitSha(repo: string, branch: string): Promise<string | null> {
+  try {
+    const res = await fetch(`https://api.github.com/repos/${repo}/commits/${branch}`, {
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": "pg-sentinel-factory",
+      },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { sha?: string };
+    return typeof data.sha === "string" ? data.sha : null;
+  } catch {
+    return null;
+  }
+}
+
+function findingFingerprint(componentId: string, filePath: string, symbolName: string | null, title: string): string {
+  const normalized = `${componentId}|${filePath.trim()}|${(symbolName ?? "").trim().toLowerCase()}|${title
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .slice(0, 120)}`;
+  return createHash("sha256").update(normalized).digest("hex").slice(0, 32);
+}
+
+function formatPrivateReport(
+  finding: db.FindingRow,
+  votes: Array<{
+    slot: number;
+    engine: "deepsec" | "pi";
+    verdict: string;
+    severity: string;
+    confidence: number;
+    reasoning: string;
+    verified_call_chain: string | null;
+    recommended_fix: string | null;
+  }>,
+  quorumSummary: string,
+): string {
+  const symbolPart = finding.symbol_name ? ` (\`${finding.symbol_name}\`)` : "";
+  return `# Private Security Review Report (${finding.id})
+
+> **CONFIDENTIAL — RESPONSIBLE DISCLOSURE REQUIRED**
+> Do not publish publicly. Review manually and follow PostgreSQL Security Team disclosure guidelines (\`security@postgresql.org\`).
+
+- **Component:** \`${finding.component_id}\`
+- **Target commit:** \`${finding.commit_sha}\`
+- **Consensus severity:** \`${finding.severity.toUpperCase()}\`
+- **Quorum verdict:** ${quorumSummary}
+- **Location:** \`${finding.file_path}\`${symbolPart}
+
+## Candidate Summary
+
+**${finding.title}**
+
+${finding.summary}
+
+${finding.call_chain ? `### Initial Call Chain\n\`\`\`\n${finding.call_chain}\n\`\`\`\n` : ""}
+
+## Independent 4-Agent Verification Votes
+
+${votes
+  .map(
+    (v) => `### Slot ${v.slot} (\`${v.engine}\`) — \`${v.verdict.toUpperCase()}\` (${v.severity}, confidence ${v.confidence})
+
+${v.reasoning}
+${v.verified_call_chain ? `\n**Verified call chain:** \`${v.verified_call_chain}\`` : ""}
+${v.recommended_fix ? `\n**Recommended defensive patch:** ${v.recommended_fix}` : ""}`,
+  )
+  .join("\n\n")}
+`;
+}
+
+async function processFinishedDiscovery(run: db.AuditRunRow, rawJson: string): Promise<void> {
+  const parsed = discoveryOutputSchema.parse(JSON.parse(rawJson));
+  const costUsd = estimateUsdCost(
+    parsed.usage.inputTokens,
+    parsed.usage.outputTokens,
+    parsed.usage.cachedInputTokens,
+  );
+
+  let majorCount = 0;
+  let mediumCount = 0;
+  let discardedCount = 0;
+
+  for (const item of parsed.findings) {
+    const action = classifyDiscoverySeverity(item.severity);
+    if (action === "discard") {
+      discardedCount += 1;
+      continue;
+    }
+
+    const fingerprint = findingFingerprint(
+      run.component_id,
+      item.filePath,
+      item.symbolName ?? null,
+      item.title,
+    );
+
+    if (action === "log_medium") {
+      mediumCount += 1;
+      await db.recordDiscoveryFinding({
+        componentId: run.component_id,
+        discoveryRunId: run.id,
+        commitSha: run.commit_sha,
+        fingerprint,
+        severity: "medium",
+        status: "logged_medium",
+        title: item.title,
+        filePath: item.filePath,
+        symbolName: item.symbolName ?? null,
+        summary: item.summary,
+        callChain: item.callChain ?? null,
+        recommendedFix: item.recommendedFix ?? null,
+      });
+      continue;
+    }
+
+    majorCount += 1;
+    await db.recordDiscoveryFinding({
+      componentId: run.component_id,
+      discoveryRunId: run.id,
+      commitSha: run.commit_sha,
+      fingerprint,
+      severity: item.severity === "critical" ? "critical" : "high",
+      status: "verifying",
+      title: item.title,
+      filePath: item.filePath,
+      symbolName: item.symbolName ?? null,
+      summary: item.summary,
+      callChain: item.callChain ?? null,
+      recommendedFix: item.recommendedFix ?? null,
+    });
+  }
+
+  const sanitizedSummary = `Discovery finished on ${run.component_id}: ${majorCount} major+ queued for 4-agent verification, ${mediumCount} medium logged, ${discardedCount} below-medium discarded.`;
+
+  await db.finishRun({
+    runId: run.id,
+    status: "completed",
+    inputTokens: parsed.usage.inputTokens,
+    outputTokens: parsed.usage.outputTokens,
+    cachedInputTokens: parsed.usage.cachedInputTokens,
+    costUsd,
+    findingsRawCount: parsed.findings.length,
+    findingsMajorCount: majorCount,
+    findingsMediumCount: mediumCount,
+    findingsDiscardedCount: discardedCount,
+    summary: sanitizedSummary,
+  });
+
+  await db.setComponentStatus(run.component_id, majorCount > 0 ? "verifying" : "completed", {
+    commitSha: run.commit_sha,
+    scanned: true,
+    spendDeltaUsd: costUsd,
+    incrementRuns: true,
+  });
+
+  await postFactoryMessage({
+    channel: "scan-runs",
+    actor: "deepsec-runner",
+    kind: "discovery_completed",
+    text: `[${run.id}] ${sanitizedSummary} Spend: $${costUsd.toFixed(4)}.`,
+  });
+}
+
+async function processFinishedVerification(run: db.AuditRunRow, rawJson: string): Promise<void> {
+  if (!run.finding_id || !run.verifier_slot) {
+    throw new Error(`Verification run ${run.id} missing finding_id or verifier_slot`);
+  }
+
+  const parsed = verificationOutputSchema.parse(JSON.parse(rawJson));
+  const costUsd = estimateUsdCost(
+    parsed.usage.inputTokens,
+    parsed.usage.outputTokens,
+    parsed.usage.cachedInputTokens,
+  );
+
+  const votes = await db.recordVerificationVote({
+    findingId: run.finding_id,
+    runId: run.id,
+    slot: run.verifier_slot,
+    engine: run.engine,
+    verdict: parsed.verdict,
+    severity: parsed.severity,
+    confidence: parsed.confidence,
+    superuserOnly: parsed.superuserOnly,
+    reachable: parsed.reachable,
+    reasoning: parsed.reasoning,
+    verifiedCallChain: parsed.verifiedCallChain ?? null,
+    recommendedFix: parsed.recommendedFix ?? null,
+  });
+
+  await db.finishRun({
+    runId: run.id,
+    status: "completed",
+    inputTokens: parsed.usage.inputTokens,
+    outputTokens: parsed.usage.outputTokens,
+    cachedInputTokens: parsed.usage.cachedInputTokens,
+    costUsd,
+    summary: `Verification slot ${run.verifier_slot}/4 (${run.engine}) voted ${parsed.verdict} (confidence ${parsed.confidence.toFixed(2)}).`,
+  });
+
+  await db.setComponentStatus(run.component_id, "verifying", {
+    spendDeltaUsd: costUsd,
+    incrementRuns: true,
+  });
+
+  await postFactoryMessage({
+    channel: "verification",
+    actor: run.engine === "deepsec" ? "deepsec-runner" : "pi-verifier",
+    kind: "verification_vote",
+    text: `[${run.id}] Quorum vote ${votes.length}/4 on component ${run.component_id} (${run.engine}): ${parsed.verdict} (confidence ${parsed.confidence.toFixed(2)}).`,
+  });
+
+  if (votes.length >= 4) {
+    const normalizedVotes: VerificationVote[] = votes.map((v) => ({
+      slot: v.slot,
+      engine: v.engine,
+      verdict: v.verdict,
+      severity: v.severity as Severity,
+      confidence: v.confidence,
+      superuserOnly: v.superuser_only,
+      reachable: v.reachable,
+    }));
+
+    const quorum = evaluateQuorum(normalizedVotes);
+    await db.finalizeFindingStatus(run.finding_id, quorum.status, quorum.finalSeverity);
+
+    if (quorum.status === "confirmed_report") {
+      const finding = await db.getFindingById(run.finding_id);
+      if (finding) {
+        const report = await db.createSecurityReport({
+          findingId: finding.id,
+          componentId: finding.component_id,
+          commitSha: finding.commit_sha,
+          severity: quorum.finalSeverity,
+          quorumSummary: quorum.summary,
+          reportMarkdown: formatPrivateReport(finding, votes, quorum.summary),
+        });
+
+        await postFactoryMessage({
+          channel: "escalations",
+          actor: "orchestrator",
+          kind: "report_ready",
+          text: `Confirmed ${quorum.finalSeverity.toUpperCase()} security report ${report.id} on ${finding.component_id} (${finding.file_path}). ${quorum.summary} Ready for private human review.`,
+        });
+
+        await postFactoryMessage({
+          channel: "verification",
+          actor: "orchestrator",
+          kind: "quorum_confirmed",
+          text: `4-agent quorum reached consensus on a ${quorum.finalSeverity.toUpperCase()} candidate in ${finding.component_id}. Report filed privately for human review under responsible disclosure.`,
+        });
+      }
+    } else {
+      await postFactoryMessage({
+        channel: "verification",
+        actor: "orchestrator",
+        kind: "quorum_closed",
+        text: `4-agent quorum closed candidate in ${run.component_id} as ${quorum.status}. ${quorum.summary}`,
+      });
+    }
+
+    await db.setComponentStatus(run.component_id, "completed");
+  }
+}
+
+async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
+  if (Date.now() - run.created_at.getTime() > RUN_TIMEOUT_MS) {
+    await db.finishRun({
+      runId: run.id,
+      status: "failed",
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedInputTokens: 0,
+      costUsd: 0,
+      summary: `Run timed out after ${Math.round(RUN_TIMEOUT_MS / 60_000)}m.`,
+      error: "timeout",
+    });
+    if (run.sandbox_id) await sandbox.stopSandbox(run.sandbox_id);
+    if (run.stage === "discovery") await db.setComponentStatus(run.component_id, "queued");
+    await postFactoryMessage({
+      channel: "factory-control",
+      actor: "orchestrator",
+      kind: "run_timeout",
+      text: `[${run.id}] ${run.stage} run on ${run.component_id} timed out and sandbox was terminated.`,
+    });
+    return;
+  }
+
+  if (run.status !== "running" || !run.sandbox_id) return;
+  const poll = await sandbox.pollSandbox(run.sandbox_id);
+  if (!poll.done) return;
+  if (!(await db.claimRunForCompletion(run.id))) return;
+
+  try {
+    if (poll.exitCode !== 0 || !poll.resultJson) {
+      throw new Error(`Sandbox exited with code ${poll.exitCode ?? "unknown"}\n${poll.logTail}`);
+    }
+    if (run.stage === "discovery") {
+      await processFinishedDiscovery(run, poll.resultJson);
+    } else {
+      await processFinishedVerification(run, poll.resultJson);
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    await db.finishRun({
+      runId: run.id,
+      status: "failed",
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedInputTokens: 0,
+      costUsd: 0,
+      summary: `${run.stage} run on ${run.component_id} failed.`,
+      error: message.slice(0, 2000),
+    });
+    if (run.stage === "discovery") {
+      await db.setComponentStatus(run.component_id, "queued");
+    }
+    await postFactoryMessage({
+      channel: "factory-control",
+      actor: "orchestrator",
+      kind: "run_failed",
+      text: `[${run.id}] ${run.stage} run on ${run.component_id} failed; component returned to queue.`,
+    });
+  } finally {
+    await sandbox.stopSandbox(run.sandbox_id);
+  }
+}
+
+export async function triggerComponentScan(componentId: string): Promise<db.AuditRunRow> {
+  const env = getEnv();
+  const component = getComponentById(componentId);
+  if (!component) throw new Error(`Unknown component: ${componentId}`);
+
+  const settings = await db.getSettings();
+  const commitSha =
+    (await fetchTargetCommitSha(settings.target_repo, settings.target_branch)) ??
+    settings.last_commit_sha ??
+    settings.target_branch;
+
+  const runId = `run_${randomUUID().slice(0, 12)}`;
+  const run = await db.createRun({
+    id: runId,
+    componentId: component.id,
+    stage: "discovery",
+    engine: "deepsec",
+    model: env.AI_MODEL,
+    thinkingLevel: env.AI_THINKING_LEVEL,
+    commitSha,
+    summary: `Deepsec discovery scan queued on ${component.name} (${commitSha.slice(0, 10)}).`,
+  });
+
+  await db.setComponentStatus(component.id, "scanning");
+
+  try {
+    const sandboxId = await sandbox.startDiscoverySandbox({
+      runId,
+      component,
+      commitSha,
+    });
+    await db.attachSandbox(runId, sandboxId);
+    await postFactoryMessage({
+      channel: "scan-runs",
+      actor: "orchestrator",
+      kind: "discovery_started",
+      text: `[${runId}] Launched deepsec discovery sandbox (${sandboxId}) on ${component.id} @ ${commitSha.slice(0, 10)} using ${env.AI_MODEL} (${env.AI_THINKING_LEVEL}).`,
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    await db.finishRun({
+      runId,
+      status: "failed",
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedInputTokens: 0,
+      costUsd: 0,
+      summary: `Failed to launch sandbox for ${component.id}.`,
+      error: msg,
+    });
+    await db.setComponentStatus(component.id, "queued");
+    throw error;
+  }
+
+  return (await db.getRun(runId)) ?? run;
+}
+
+export async function tick(): Promise<{
+  commitSha: string | null;
+  synced: number;
+  started: string[];
+  gateReason?: string;
+}> {
+  const env = getEnv();
+  const settings = await db.getSettings();
+  const commitSha =
+    (await fetchTargetCommitSha(settings.target_repo, settings.target_branch)) ??
+    settings.last_commit_sha;
+  await db.touchTick(commitSha);
+
+  const running = await db.activeRuns();
+  for (const run of running) {
+    await syncActiveRun(run).catch((error) =>
+      console.error(`[pipeline] failed syncing ${run.id}:`, error),
+    );
+  }
+
+  const [stillRunning, budget] = await Promise.all([db.activeRuns(), db.getBudgetMetrics()]);
+  const gate = evaluateLaunchGate({
+    paused: settings.paused,
+    runningCount: stillRunning.length,
+    maxConcurrentRuns: env.MAX_CONCURRENT_RUNS,
+    rollingInputTpm: budget.rollingInputTpm,
+    tpmInputCeiling: settings.tpm_input_ceiling,
+    dailySpendUsd: budget.dailySpendUsd,
+    dailyBudgetUsd: Number(settings.daily_budget_usd),
+    totalSpendUsd: budget.totalSpendUsd,
+    totalBudgetUsd: Number(settings.total_budget_usd),
+  });
+
+  if (!gate.allowed) {
+    return {
+      commitSha,
+      synced: running.length,
+      started: [],
+      gateReason: gate.reason,
+    };
+  }
+
+  const started: string[] = [];
+  const availableSlots = env.MAX_CONCURRENT_RUNS - stillRunning.length;
+
+  for (let i = 0; i < availableSlots; i++) {
+    // Priority 1: Fill 4-agent verification quorum slots before starting new discovery scans.
+    const nextVerify = await db.nextPendingVerificationSlot();
+    if (nextVerify) {
+      const runId = `ver_${randomUUID().slice(0, 12)}`;
+      await db.createRun({
+        id: runId,
+        componentId: nextVerify.finding.component_id,
+        findingId: nextVerify.finding.id,
+        stage: "verification",
+        engine: nextVerify.engine,
+        verifierSlot: nextVerify.slot,
+        model: env.AI_MODEL,
+        thinkingLevel: env.AI_THINKING_LEVEL,
+        commitSha: nextVerify.finding.commit_sha,
+        summary: `Verification slot ${nextVerify.slot}/4 (${nextVerify.engine}) launched for ${nextVerify.finding.component_id}.`,
+      });
+      try {
+        const sandboxId = await sandbox.startVerificationSandbox({
+          runId,
+          finding: {
+            id: nextVerify.finding.id,
+            componentId: nextVerify.finding.component_id,
+            title: nextVerify.finding.title,
+            severity: nextVerify.finding.severity,
+            filePath: nextVerify.finding.file_path,
+            symbolName: nextVerify.finding.symbol_name,
+            summary: nextVerify.finding.summary,
+            callChain: nextVerify.finding.call_chain,
+            commitSha: nextVerify.finding.commit_sha,
+          },
+          slot: nextVerify.slot,
+          engine: nextVerify.engine,
+        });
+        await db.attachSandbox(runId, sandboxId);
+        started.push(runId);
+        await postFactoryMessage({
+          channel: "verification",
+          actor: "orchestrator",
+          kind: "verification_started",
+          text: `[${runId}] Launched independent verifier slot ${nextVerify.slot}/4 (${nextVerify.engine}) in sandbox ${sandboxId} for ${nextVerify.finding.component_id}.`,
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        await db.finishRun({
+          runId,
+          status: "failed",
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedInputTokens: 0,
+          costUsd: 0,
+          summary: `Verification slot ${nextVerify.slot}/4 failed to launch.`,
+          error: msg,
+        });
+      }
+      continue;
+    }
+
+    // Priority 2: Launch Stage 1 deepsec discovery scan on the next priority Postgres component.
+    if (!commitSha) break;
+    const nextComp = await db.pickNextComponentForScan(commitSha);
+    if (!nextComp) break;
+
+    try {
+      const launched = await triggerComponentScan(nextComp.id);
+      started.push(launched.id);
+    } catch (error) {
+      console.error(`[pipeline] failed launching discovery for ${nextComp.id}:`, error);
+      break;
+    }
+  }
+
+  return {
+    commitSha,
+    synced: running.length,
+    started,
+  };
+}
