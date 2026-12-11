@@ -17,20 +17,12 @@ export const metadata: Metadata = {
   metadataBase: SITE_URL,
   title: SITE_TITLE,
   description: SITE_DESCRIPTION,
-  applicationName: SITE_NAME,
   alternates: { canonical: "/" },
   openGraph: {
     type: "website",
     url: "/",
     siteName: SITE_NAME,
-    title: SITE_TITLE,
-    description: SITE_DESCRIPTION,
     locale: "en_US",
-  },
-  twitter: {
-    card: "summary_large_image",
-    title: SITE_TITLE,
-    description: SITE_DESCRIPTION,
   },
 };
 
