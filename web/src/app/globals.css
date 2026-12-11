@@ -1,51 +1,17 @@
 @import "tailwindcss";
 
-:root {
-  --bg-canvas: #090a0d;
-  --bg-panel: #0f1117;
-  --bg-panel-elevated: #141821;
-  --border-subtle: #1d222e;
-  --border-bright: #2a3242;
-  --neon-green: #00e599;
-  --neon-green-dim: rgba(0, 229, 153, 0.14);
-  --neon-cyan: #38bdf8;
-  --text-primary: #f3f5f8;
-  --text-secondary: #98a2b3;
-  --text-muted: #667085;
-}
-
-* {
-  box-sizing: border-box;
+@theme {
+  --color-canvas: #0b0c0f;
+  --color-line: #1c1f26;
+  --color-ink: #ededef;
+  --color-ink-2: #a1a1aa;
+  --color-ink-3: #6b6b74;
+  --color-neon: #00e599;
 }
 
 html,
 body {
-  background-color: var(--bg-canvas);
-  color: var(--text-primary);
-  min-height: 100%;
+  background-color: var(--color-canvas);
+  color: var(--color-ink);
   -webkit-font-smoothing: antialiased;
-}
-
-.neon-grid-bg {
-  background-image:
-    radial-gradient(640px 320px at 14% 0%, rgba(0, 229, 153, 0.09), transparent 70%),
-    radial-gradient(520px 280px at 88% 4%, rgba(56, 189, 248, 0.06), transparent 72%),
-    linear-gradient(to right, rgba(255, 255, 255, 0.025) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
-  background-size: 100% 100%, 100% 100%, 48px 48px, 48px 48px;
-}
-
-@keyframes pulse-dot {
-  0%, 100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.45;
-    transform: scale(0.85);
-  }
-}
-
-.live-pulse {
-  animation: pulse-dot 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
 }
