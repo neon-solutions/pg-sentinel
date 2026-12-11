@@ -61,14 +61,21 @@ export function piSandboxFiles(): Record<string, string> {
 // (epoch seconds) before which the summary must be written.
 export function piRunCommands(input: { modelRef: string; thinking: string; promptFile: string }): string {
   return `PI_ARGS=(--print --mode json --no-mcp --session-dir /tmp/pi-sessions --session-id audit --thinking "${input.thinking}" --model "${input.modelRef}")
+# A killed pi keeps the message_end events it already wrote, so its usage is still summarized.
+run_pi() {
+  local left=$(( DEADLINE - $(date +%s) ))
+  [ "$left" -gt 1 ] || left=1
+  timeout --kill-after=10 "$left" pi "\${PI_ARGS[@]}" "$1" > "$2" 2>> /tmp/out/pi-stderr.log \\
+    || echo "[pg-sentinel] pi exited with code $?"
+}
 attempt=1
-pi "\${PI_ARGS[@]}" @${input.promptFile} > /tmp/out/pi-1.jsonl 2>> /tmp/out/pi-stderr.log || true
+run_pi @${input.promptFile} /tmp/out/pi-1.jsonl
 while [ "$attempt" -le ${MAX_RATE_LIMIT_RESUMES} ] && [ $(( $(date +%s) + ${RATE_LIMIT_WAIT_SECONDS} )) -lt "$DEADLINE" ] \\
   && node ${PI_EXTRACT_PATH} rate-limited "/tmp/out/pi-$attempt.jsonl"; do
   echo "[pg-sentinel] AI Gateway rate limit on attempt $attempt; resuming the pi session in ${RATE_LIMIT_WAIT_SECONDS}s"
   sleep ${RATE_LIMIT_WAIT_SECONDS}
   attempt=$((attempt + 1))
-  pi "\${PI_ARGS[@]}" "${CONTINUE_PROMPT}" > "/tmp/out/pi-$attempt.jsonl" 2>> /tmp/out/pi-stderr.log || true
+  run_pi "${CONTINUE_PROMPT}" "/tmp/out/pi-$attempt.jsonl"
 done
 tail -n 20 /tmp/out/pi-stderr.log || true
 node ${PI_EXTRACT_PATH} summarize $(seq -f "/tmp/out/pi-%g.jsonl" 1 "$attempt") > /tmp/out/result.json
