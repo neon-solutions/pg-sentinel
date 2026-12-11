@@ -64,7 +64,7 @@ function buildServer(): McpServer {
     "trigger_component",
     {
       description:
-        "Manually start a Stage 1 discovery scan on a specific Postgres component: one run per configured model. Returns the runs that fit in free slots; the next ticks launch the rest.",
+        "Manually start a Stage 1 discovery scan on a specific Postgres component, with one run per configured model, and run one factory tick. Returns the run ids that tick started; later ticks launch the scan's remaining runs as slots free up.",
       inputSchema: z.object({ componentId: z.string().min(1) }),
     },
     async ({ componentId }) => json(await triggerComponentScan(componentId)),

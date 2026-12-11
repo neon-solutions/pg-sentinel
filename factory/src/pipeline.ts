@@ -233,9 +233,10 @@ async function processFinishedDiscovery(
 async function settleScan(componentId: string): Promise<void> {
   const component = await db.getComponent(componentId);
   if (component?.status !== "scanning") return;
+  if (!component.scan_started_at) throw new Error(`${componentId} is scanning without a scan start time`);
   const plan = planScan(getEnv().AI_MODELS, await db.listScanRuns(componentId), MAX_RUN_ATTEMPTS);
   if (!isScanDone(plan)) return;
-  await db.finishComponentScan(componentId, plan.completed.length > 0 ? "scanned" : "failed");
+  await db.finishComponentScan(componentId, component.scan_started_at, plan.completed.length > 0 ? "scanned" : "failed");
   if (plan.exhausted.length === 0) return;
   await postFactoryMessage({
     channel: "factory-control",
@@ -491,10 +492,10 @@ async function evaluateCurrentLaunchGate(
   });
 }
 
-// Starts a scan of every configured model and launches as many of its runs as free slots allow;
-// the tick launches the rest.
-export async function triggerComponentScan(componentId: string): Promise<{ runs: db.AuditRunRow[] }> {
-  const env = getEnv();
+// The tick launches the scan's runs, so manual triggers and the cron share one scheduler.
+export async function triggerComponentScan(
+  componentId: string,
+): Promise<{ componentId: string; commitSha: string; models: readonly ModelId[]; started: string[] }> {
   const [settings, running] = await Promise.all([db.getSettings(), db.activeRuns()]);
   const gate = await evaluateCurrentLaunchGate(settings, running.length);
   if (!gate.allowed) throw new Error(`Launch blocked: ${gate.reason}`);
@@ -504,17 +505,9 @@ export async function triggerComponentScan(componentId: string): Promise<{ runs:
     (await fetchTargetCommitSha(settings.target_repo, settings.target_branch)) ??
     settings.last_commit_sha ??
     settings.target_branch;
-  const component = await db.startComponentScan(componentId, commitSha);
-  if (!component) throw new Error(`${componentId} is already scanning`);
-
-  const runs: db.AuditRunRow[] = [];
-  for (let i = running.length; i < env.MAX_CONCURRENT_RUNS; i++) {
-    // A tick can launch some of this scan's models between these launches.
-    const [model] = planScan(env.AI_MODELS, await db.listScanRuns(componentId), MAX_RUN_ATTEMPTS).pending;
-    if (!model) break;
-    runs.push(await launchDiscovery(component, model));
-  }
-  return { runs };
+  if (!(await db.startComponentScan(componentId, commitSha))) throw new Error(`${componentId} is already scanning`);
+  const { started } = await tick();
+  return { componentId, commitSha, models: getEnv().AI_MODELS, started };
 }
 
 async function launchDiscovery(component: db.ComponentRow, model: ModelId): Promise<db.AuditRunRow> {

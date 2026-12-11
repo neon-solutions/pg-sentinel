@@ -187,6 +187,9 @@ ALTER TABLE pg_components ADD COLUMN IF NOT EXISTS scan_started_at timestamptz;
 -- Scans started before per-model scans have no start time to collect their runs by.
 UPDATE pg_components SET status = 'queued' WHERE status = 'scanning' AND scan_started_at IS NULL;
 ALTER TABLE public_findings_ledger ADD COLUMN IF NOT EXISTS model text;
+-- Overlapping ticks can pick the same pending model; the second insert fails instead of launching a duplicate.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_runs_active_discovery ON audit_runs (component_id, model)
+  WHERE stage = 'discovery' AND status IN ('running', 'completing');
 `;
 
 export async function ensureSchema(): Promise<void> {
@@ -431,25 +434,31 @@ const STATUS_FROM_FINDINGS = `CASE WHEN EXISTS (
   SELECT 1 FROM findings f WHERE f.component_id = pg_components.id AND f.status = 'verifying'
 ) THEN 'verifying' ELSE 'completed' END`;
 
-export async function finishComponentScan(componentId: string, outcome: "scanned" | "failed"): Promise<void> {
+// Matching the start time keeps a stale decision about a finished scan from closing a newer one.
+// pg returns timestamps truncated to milliseconds.
+export async function finishComponentScan(
+  componentId: string,
+  scanStartedAt: Date,
+  outcome: "scanned" | "failed",
+): Promise<void> {
   await ensureSchema();
   await getPool().query(
     `UPDATE pg_components
-     SET status = CASE WHEN $2 = 'failed' THEN 'failed' ELSE ${STATUS_FROM_FINDINGS} END,
+     SET status = CASE WHEN $3 = 'failed' THEN 'failed' ELSE ${STATUS_FROM_FINDINGS} END,
          last_commit_sha = scan_commit_sha,
-         last_scanned_at = CASE WHEN $2 = 'scanned' THEN now() ELSE last_scanned_at END,
+         last_scanned_at = CASE WHEN $3 = 'scanned' THEN now() ELSE last_scanned_at END,
          updated_at = now()
-     WHERE id = $1 AND status = 'scanning'`,
-    [componentId, outcome],
+     WHERE id = $1 AND status = 'scanning' AND date_trunc('milliseconds', scan_started_at) = $2`,
+    [componentId, scanStartedAt, outcome],
   );
 }
 
-// A scan in progress owns the status until it finishes.
+// A scan in progress owns the status until it finishes, and a failed scan keeps it until the next one.
 export async function refreshComponentStatus(componentId: string): Promise<void> {
   await ensureSchema();
   await getPool().query(
     `UPDATE pg_components SET status = ${STATUS_FROM_FINDINGS}, updated_at = now()
-     WHERE id = $1 AND status <> 'scanning'`,
+     WHERE id = $1 AND status NOT IN ('scanning', 'failed')`,
     [componentId],
   );
 }
