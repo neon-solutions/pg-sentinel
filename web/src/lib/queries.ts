@@ -47,6 +47,7 @@ export interface PublicRunRow {
 export interface PublicFindingCountsRow {
   id: number;
   confirmed: number;
+  exploited: number;
   verifying: number;
   medium: number;
 }
@@ -176,7 +177,7 @@ const SQL_MODELS = `
   LEFT JOIN (
     SELECT model,
            COUNT(*) FILTER (WHERE status <> 'logged_medium') AS candidates,
-           COUNT(*) FILTER (WHERE status = 'confirmed_report') AS confirmed
+           COUNT(*) FILTER (WHERE status IN ('confirmed_report', 'exploiting', 'confirmed_exploitable')) AS confirmed
     FROM public_findings_ledger
     WHERE ${PUBLIC_FINDINGS_AS_OF_TODAY}
     GROUP BY model
@@ -197,9 +198,13 @@ const SQL_RUNS = `
   LIMIT 40
 `;
 
+// Buckets stay monotonic within the day gate: a candidate that passed the quorum counts as
+// theoretically confirmed through the whole exploitation round, and the practical count only
+// ever rises when a reproduction lands.
 const SQL_FINDING_COUNTS = `
   SELECT 1 AS id,
-         COUNT(*) FILTER (WHERE status = 'confirmed_report')::int AS confirmed,
+         COUNT(*) FILTER (WHERE status IN ('confirmed_report', 'exploiting', 'confirmed_exploitable'))::int AS confirmed,
+         COUNT(*) FILTER (WHERE status = 'confirmed_exploitable')::int AS exploited,
          COUNT(*) FILTER (WHERE status = 'verifying')::int AS verifying,
          COUNT(*) FILTER (WHERE status = 'logged_medium')::int AS medium
   FROM public_findings_ledger

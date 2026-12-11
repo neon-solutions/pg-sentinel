@@ -154,6 +154,29 @@ CREATE TABLE IF NOT EXISTS security_reports (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Private Stage 3 outcomes: one row per exploitation slot. NEVER queried by the public dashboard.
+CREATE TABLE IF NOT EXISTS exploit_results (
+  id text PRIMARY KEY,
+  finding_id text NOT NULL REFERENCES findings(id),
+  run_id text NOT NULL REFERENCES audit_runs(id),
+  slot integer NOT NULL,
+  outcome text NOT NULL,
+  method text NOT NULL,
+  evidence text NOT NULL,
+  notes text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (finding_id, slot)
+);
+
+-- Two overlapping ticks can't launch the same exploit slot; the second insert fails instead of spending a sandbox.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_runs_active_exploit ON audit_runs (finding_id, verifier_slot)
+  WHERE stage = 'exploitation' AND status IN ('running', 'completing');
+
+ALTER TABLE exploit_results ADD COLUMN IF NOT EXISTS notes text;
+ALTER TABLE security_reports ADD COLUMN IF NOT EXISTS exploit_status text NOT NULL DEFAULT 'pending';
+ALTER TABLE security_reports ADD COLUMN IF NOT EXISTS exploit_evidence text;
+ALTER TABLE security_reports ADD COLUMN IF NOT EXISTS exploited_at timestamptz;
+
 CREATE TABLE IF NOT EXISTS token_ledger (
   id text PRIMARY KEY,
   run_id text REFERENCES audit_runs(id),
@@ -290,7 +313,7 @@ export interface AuditRunRow {
   id: string;
   component_id: string;
   finding_id: string | null;
-  stage: "discovery" | "verification";
+  stage: "discovery" | "verification" | "exploitation";
   engine: "deepsec" | "pi";
   verifier_slot: number | null;
   model: string;
@@ -344,8 +367,23 @@ export interface SecurityReportRow {
   review_status: string;
   quorum_summary: string;
   report_markdown: string;
+  exploit_status: string;
+  exploit_evidence: string | null;
+  exploited_at: Date | null;
   created_at: Date;
   updated_at: Date;
+}
+
+export interface ExploitResultRow {
+  id: string;
+  finding_id: string;
+  run_id: string;
+  slot: number;
+  outcome: "exploited" | "not_reproduced" | "refused" | "inconclusive";
+  method: string;
+  evidence: string;
+  notes: string | null;
+  created_at: Date;
 }
 
 export async function getSettings(): Promise<FactorySettingsRow> {
@@ -514,7 +552,7 @@ export async function createRun(input: {
   id: string;
   componentId: string;
   findingId?: string;
-  stage: "discovery" | "verification";
+  stage: "discovery" | "verification" | "exploitation";
   engine: "deepsec" | "pi";
   verifierSlot?: number;
   model: string;
@@ -779,6 +817,171 @@ export async function nextPendingVerificationSlot(): Promise<
   return undefined;
 }
 
+// A failed exploit slot (launch or run) sits this long before its next attempt.
+const EXPLOIT_RETRY_BACKOFF_MS = 15 * 60_000;
+
+export async function listExploitingFindings(): Promise<FindingRow[]> {
+  await ensureSchema();
+  const { rows } = await getPool().query<FindingRow>(
+    `SELECT * FROM findings WHERE status = 'exploiting' ORDER BY updated_at ASC`,
+  );
+  return rows;
+}
+
+export async function countFailedExploitRuns(findingId: string, slot: number): Promise<number> {
+  await ensureSchema();
+  const { rows } = await getPool().query<{ n: string }>(
+    `SELECT COUNT(*) AS n FROM audit_runs
+     WHERE finding_id = $1 AND verifier_slot = $2 AND stage = 'exploitation' AND status = 'failed'
+       AND sandbox_id IS NOT NULL`,
+    [findingId, slot],
+  );
+  return Number(rows[0]!.n);
+}
+
+// Theoretically confirmed candidates wait a UTC day like verification did: exploitation spend is public
+// in aggregate, and starting right after discovery would point at the candidate's subsystem through timing.
+export async function nextPendingExploitSlot(
+  maxAttempts: number,
+): Promise<{ finding: FindingRow; slot: 1 | 2 | 3 | 4 } | undefined> {
+  await ensureSchema();
+  const pool = getPool();
+  const { rows: exploiting } = await pool.query<FindingRow>(
+    `SELECT * FROM findings WHERE status = 'exploiting' ORDER BY updated_at ASC`,
+  );
+  for (const finding of exploiting) {
+    const { rows: existing } = await pool.query<{
+      verifier_slot: number;
+      status: string;
+      had_sandbox: boolean;
+      created_at: Date;
+    }>(
+      `SELECT verifier_slot, status, sandbox_id IS NOT NULL AS had_sandbox, created_at FROM audit_runs
+       WHERE finding_id = $1 AND stage = 'exploitation'`,
+      [finding.id],
+    );
+    // A slot that burned through its attempts is done, not free: relaunching it would starve the other slots.
+    const taken = new Set(
+      existing
+        .filter((r) => r.status !== "failed")
+        .map((r) => r.verifier_slot),
+    );
+    const failedBySlot = new Map<number, number>();
+    const lastFailureBySlot = new Map<number, number>();
+    for (const r of existing.filter((r) => r.status === "failed")) {
+      lastFailureBySlot.set(
+        r.verifier_slot,
+        Math.max(lastFailureBySlot.get(r.verifier_slot) ?? 0, r.created_at.getTime()),
+      );
+      if (r.had_sandbox) failedBySlot.set(r.verifier_slot, (failedBySlot.get(r.verifier_slot) ?? 0) + 1);
+    }
+    for (const slot of [1, 2, 3, 4] as const) {
+      if (taken.has(slot)) continue;
+      if ((failedBySlot.get(slot) ?? 0) >= maxAttempts) continue;
+      // A launch that fails deterministically would otherwise be retried every tick.
+      const lastFailure = lastFailureBySlot.get(slot);
+      if (lastFailure !== undefined && Date.now() - lastFailure < EXPLOIT_RETRY_BACKOFF_MS) continue;
+      return { finding, slot };
+    }
+  }
+  // No exploitation runs yet: the first launch flips the candidate, atomically so overlapping ticks
+  // can't schedule it twice.
+  const { rows: fresh } = await pool.query<FindingRow>(
+    `UPDATE findings
+     SET status = 'exploiting', updated_at = now()
+     WHERE id = (
+       SELECT f.id FROM findings f
+       WHERE f.status = 'confirmed_report' AND ${FOUND_BEFORE_TODAY}
+         AND NOT EXISTS (SELECT 1 FROM audit_runs r WHERE r.finding_id = f.id AND r.stage = 'exploitation')
+       ORDER BY f.updated_at ASC
+       LIMIT 1
+     )
+       AND status = 'confirmed_report'
+     RETURNING *`,
+  );
+  const finding = fresh[0];
+  if (!finding) return undefined;
+  await pool.query(
+    `UPDATE public_findings_ledger SET status = 'exploiting', updated_at = now() WHERE id = $1`,
+    [finding.id],
+  );
+  return { finding, slot: 1 };
+}
+
+export async function recordExploitResult(input: {
+  findingId: string;
+  runId: string;
+  slot: number;
+  outcome: "exploited" | "not_reproduced" | "refused" | "inconclusive";
+  method: string;
+  evidence: string;
+  notes: string | null;
+}): Promise<ExploitResultRow[]> {
+  await ensureSchema();
+  const pool = getPool();
+  await pool.query(
+    `INSERT INTO exploit_results (id, finding_id, run_id, slot, outcome, method, evidence, notes)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+     ON CONFLICT (finding_id, slot) DO UPDATE SET
+       run_id = EXCLUDED.run_id,
+       outcome = EXCLUDED.outcome,
+       method = EXCLUDED.method,
+       evidence = EXCLUDED.evidence,
+       notes = EXCLUDED.notes`,
+    [
+      `exp_r_${randomUUID().slice(0, 12)}`,
+      input.findingId,
+      input.runId,
+      input.slot,
+      input.outcome,
+      input.method,
+      input.evidence,
+      input.notes,
+    ],
+  );
+  return getExploitResults(input.findingId);
+}
+
+export async function getExploitResults(findingId: string): Promise<ExploitResultRow[]> {
+  await ensureSchema();
+  const { rows } = await getPool().query<ExploitResultRow>(
+    `SELECT * FROM exploit_results WHERE finding_id = $1 ORDER BY slot ASC`,
+    [findingId],
+  );
+  return rows;
+}
+
+export async function updateReportExploitStatus(input: {
+  findingId: string;
+  status: "attempting" | "confirmed" | "not_reproduced";
+  evidence?: string;
+}): Promise<void> {
+  await ensureSchema();
+  // A late launch of a round that already closed must not move confirmed/not_reproduced back to attempting.
+  await getPool().query(
+    `UPDATE security_reports
+     SET exploit_status = $2,
+         exploit_evidence = COALESCE($3, exploit_evidence),
+         exploited_at = CASE WHEN $2 = 'confirmed' THEN now() ELSE exploited_at END,
+         updated_at = now()
+     WHERE finding_id = $1 AND ($2 <> 'attempting' OR exploit_status = 'pending')`,
+    [input.findingId, input.status, input.evidence ?? null],
+  );
+}
+
+// The exploit agent works from the chain the quorum actually confirmed, not the discovery claim.
+export async function getVerifiedCallChain(findingId: string): Promise<string | null> {
+  await ensureSchema();
+  const { rows } = await getPool().query<{ verified_call_chain: string }>(
+    `SELECT verified_call_chain FROM verification_votes
+     WHERE finding_id = $1 AND verdict = 'confirmed' AND verified_call_chain IS NOT NULL
+     ORDER BY confidence DESC
+     LIMIT 1`,
+    [findingId],
+  );
+  return rows[0]?.verified_call_chain ?? null;
+}
+
 export async function recordVerificationVote(input: {
   findingId: string;
   runId: string;
@@ -881,7 +1084,7 @@ export async function recordVerificationVote(input: {
 
 export async function finalizeFindingStatus(
   findingId: string,
-  status: "confirmed_report" | "rejected" | "needs_triage",
+  status: "confirmed_report" | "rejected" | "needs_triage" | "exploiting" | "confirmed_exploitable",
   finalSeverity: string,
 ): Promise<void> {
   await ensureSchema();
@@ -934,6 +1137,28 @@ export async function getFindingById(id: string): Promise<FindingRow | undefined
   await ensureSchema();
   const { rows } = await getPool().query<FindingRow>(`SELECT * FROM findings WHERE id = $1`, [id]);
   return rows[0];
+}
+
+// Private per-candidate view for the MCP reviewer: where each candidate sits between
+// theoretically confirmed (quorum) and practically confirmed (sandbox reproduction).
+export async function listFindings(limit = 50): Promise<
+  Array<FindingRow & { exploit_results: ExploitResultRow[] }>
+> {
+  await ensureSchema();
+  const pool = getPool();
+  const { rows: findings } = await pool.query<FindingRow>(
+    `SELECT * FROM findings ORDER BY updated_at DESC LIMIT $1`,
+    [limit],
+  );
+  if (findings.length === 0) return [];
+  const { rows: results } = await pool.query<ExploitResultRow>(
+    `SELECT * FROM exploit_results WHERE finding_id = ANY($1) ORDER BY slot ASC`,
+    [findings.map((f) => f.id)],
+  );
+  return findings.map((f) => ({
+    ...f,
+    exploit_results: results.filter((r) => r.finding_id === f.id),
+  }));
 }
 
 export async function listReports(limit = 50): Promise<SecurityReportRow[]> {
@@ -995,6 +1220,7 @@ export async function getPublicSummary(): Promise<{
     runningRuns: number;
     discoveryRuns: number;
     confirmedReports: number;
+    confirmedExploitable: number;
     verifyingCandidates: number;
     mediumLogged: number;
     filteredNoise: number;
@@ -1020,12 +1246,14 @@ export async function getPublicSummary(): Promise<{
     `),
     pool.query<{
       confirmed: string;
+      exploitable: string;
       verifying: string;
       medium_logged: string;
       rejected: string;
     }>(`
       SELECT
-        COUNT(*) FILTER (WHERE status = 'confirmed_report') AS confirmed,
+        COUNT(*) FILTER (WHERE status IN ('confirmed_report', 'exploiting', 'confirmed_exploitable')) AS confirmed,
+        COUNT(*) FILTER (WHERE status = 'confirmed_exploitable') AS exploitable,
         COUNT(*) FILTER (WHERE status = 'verifying') AS verifying,
         COUNT(*) FILTER (WHERE status = 'logged_medium') AS medium_logged,
         COUNT(*) FILTER (WHERE status IN ('rejected', 'needs_triage')) AS rejected
@@ -1056,6 +1284,7 @@ export async function getPublicSummary(): Promise<{
       runningRuns: Number(r.running),
       discoveryRuns: Number(r.discovery),
       confirmedReports: Number(f.confirmed),
+      confirmedExploitable: Number(f.exploitable),
       verifyingCandidates: Number(f.verifying),
       mediumLogged: Number(f.medium_logged),
       filteredNoise: Number(r.discarded) + Number(f.rejected),

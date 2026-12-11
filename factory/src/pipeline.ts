@@ -8,6 +8,7 @@ import {
   type SandboxShape,
   sandboxCostCeilingUsd,
   type Severity,
+  summarizeExploitSlots,
   type VerificationVote,
 } from "./budget.ts";
 import { getComponentById } from "./components.ts";
@@ -47,6 +48,13 @@ const verificationOutputSchema = z.object({
   reasoning: z.string().min(1),
   verifiedCallChain: z.string().nullable().optional(),
   recommendedFix: z.string().nullable().optional(),
+});
+
+const exploitOutputSchema = z.object({
+  outcome: z.enum(["exploited", "not_reproduced", "refused", "inconclusive"]),
+  method: z.string().min(1),
+  evidence: z.string().min(1),
+  notes: z.string().optional(),
 });
 
 async function fetchTargetCommitSha(repo: string, branch: string): Promise<string | null> {
@@ -348,8 +356,111 @@ async function processFinishedVerification(
   await db.refreshComponentStatus(run.component_id);
 }
 
+async function processFinishedExploit(
+  run: db.AuditRunRow,
+  parsed: z.infer<typeof exploitOutputSchema>,
+  usage: PiUsage,
+): Promise<void> {
+  if (!run.finding_id || !run.verifier_slot) {
+    throw new Error(`Exploitation run ${run.id} missing finding_id or slot`);
+  }
+  const costUsd = usageCostUsd(run, usage);
+  const label = modelLabel(run.model);
+
+  await db.recordExploitResult({
+    findingId: run.finding_id,
+    runId: run.id,
+    slot: run.verifier_slot,
+    outcome: parsed.outcome,
+    method: parsed.method,
+    evidence: parsed.evidence,
+    notes: parsed.notes ?? null,
+  });
+
+  await db.finishRun({
+    runId: run.id,
+    status: "completed",
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    cachedInputTokens: usage.cacheReadTokens,
+    costUsd,
+    summary: `Exploit slot ${run.verifier_slot}/4 (${label}): ${parsed.outcome}.`,
+  });
+
+  await db.addComponentSpend(run.component_id, costUsd, { completedRun: true });
+
+  const finding = await db.getFindingById(run.finding_id);
+  if (!finding) throw new Error(`Exploitation run ${run.id} references missing finding ${run.finding_id}`);
+
+  await postFactoryMessage({
+    channel: "verification",
+    actor: "pi-exploiter",
+    kind: "exploit_result",
+    text: `[${run.id}] Exploit slot ${run.verifier_slot}/4 (${label}) on ${run.component_id}: ${parsed.outcome}.`,
+  });
+
+  await settleExploitation(finding.id);
+}
+
+// Closes the exploitation round when one slot reproduced the issue or every slot is done trying.
+// The row is re-read so a caller holding a stale copy can't finalize a round a sibling already closed.
+async function settleExploitation(findingId: string): Promise<void> {
+  const finding = await db.getFindingById(findingId);
+  if (!finding || finding.status !== "exploiting") return;
+  const results = await db.getExploitResults(finding.id);
+  const slots = await Promise.all(
+    ([1, 2, 3, 4] as const).map(async (slot) => ({
+      slot,
+      outcome: results.find((r) => r.slot === slot)?.outcome,
+      exhausted: (await db.countFailedExploitRuns(finding.id, slot)) >= MAX_RUN_ATTEMPTS,
+    })),
+  );
+  const summary = summarizeExploitSlots(slots);
+  if (summary.status === "pending") return;
+
+  if (summary.status === "confirmed") {
+    await db.finalizeFindingStatus(finding.id, "confirmed_exploitable", finding.severity);
+    const evidence = results
+      .filter((r) => r.outcome === "exploited")
+      .map(
+        (r) =>
+          `Slot ${r.slot}:\nMethod: ${r.method}\nEvidence: ${r.evidence}` +
+          (r.notes ? `\nReviewer notes: ${r.notes}` : ""),
+      )
+      .join("\n\n")
+      .slice(0, 8000);
+    await db.updateReportExploitStatus({ findingId: finding.id, status: "confirmed", evidence });
+    await postFactoryMessage({
+      channel: "escalations",
+      actor: "orchestrator",
+      kind: "exploit_confirmed",
+      text: `Exploit slot ${summary.exploitedSlot} reproduced candidate ${finding.id} (${finding.component_id}) in a live sandbox. The report is now CONFIRMED EXPLOITABLE and ready for expert review.`,
+    });
+    await postFactoryMessage({
+      channel: "verification",
+      actor: "orchestrator",
+      kind: "exploit_confirmed",
+      text: `Candidate ${finding.id} on ${finding.component_id} was reproduced in a live sandbox (slot ${summary.exploitedSlot}).`,
+    });
+  } else {
+    // Not reproducing in the sandbox doesn't overturn the static quorum; the candidate stays
+    // theoretically confirmed with the failed practical round on its record.
+    await db.finalizeFindingStatus(finding.id, "confirmed_report", finding.severity);
+    await db.updateReportExploitStatus({ findingId: finding.id, status: "not_reproduced" });
+    await postFactoryMessage({
+      channel: "verification",
+      actor: "orchestrator",
+      kind: "exploit_not_reproduced",
+      text: `Exploitation round closed for candidate ${finding.id} on ${finding.component_id}: ${summary.summary} It stays theoretically confirmed.`,
+    });
+  }
+  await db.refreshComponentStatus(finding.component_id);
+}
+
 function sandboxShape(run: db.AuditRunRow): SandboxShape {
-  return run.stage === "discovery" ? sandbox.DISCOVERY_SANDBOX : sandbox.VERIFICATION_SANDBOX;
+  if (run.stage === "discovery") return sandbox.DISCOVERY_SANDBOX;
+  if (run.stage === "verification") return sandbox.VERIFICATION_SANDBOX;
+  return sandbox.EXPLOIT_SANDBOX;
 }
 
 async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
@@ -396,9 +507,13 @@ async function completeRun(run: db.AuditRunRow, poll: sandbox.SandboxPollResult)
       const outcome = readPiRun(poll.resultJson, discoveryOutputSchema);
       if (outcome.ok) await processFinishedDiscovery(run, outcome.output, outcome.usage);
       else failure = { ...outcome, error: `${outcome.error}\n${poll.logTail}` };
-    } else {
+    } else if (run.stage === "verification") {
       const outcome = readPiRun(poll.resultJson, verificationOutputSchema);
       if (outcome.ok) await processFinishedVerification(run, outcome.output, outcome.usage);
+      else failure = { ...outcome, error: `${outcome.error}\n${poll.logTail}` };
+    } else {
+      const outcome = readPiRun(poll.resultJson, exploitOutputSchema);
+      if (outcome.ok) await processFinishedExploit(run, outcome.output, outcome.usage);
       else failure = { ...outcome, error: `${outcome.error}\n${poll.logTail}` };
     }
   } catch (error) {
@@ -435,6 +550,25 @@ async function failRun(run: db.AuditRunRow, error: string, usage: PiUsage): Prom
       text: `[${run.id}] ${label} discovery on ${run.component_id} failed; it is retried until ${MAX_RUN_ATTEMPTS} attempts fail.`,
     });
     await settleScan(run.component_id);
+    return;
+  }
+
+  if (run.stage === "exploitation") {
+    if (!run.finding_id || !run.verifier_slot) return;
+    const finding = await db.getFindingById(run.finding_id);
+    if (!finding) throw new Error(`Exploitation run ${run.id} references missing finding ${run.finding_id}`);
+    const failures = await db.countFailedExploitRuns(run.finding_id, run.verifier_slot);
+    const exhausted = failures >= MAX_RUN_ATTEMPTS;
+    // An exhausted slot can be the last thing the round was waiting for; settle before posting.
+    await settleExploitation(finding.id);
+    await postFactoryMessage({
+      channel: "verification",
+      actor: "orchestrator",
+      kind: "run_failed",
+      text: exhausted
+        ? `[${run.id}] Exploit slot ${run.verifier_slot}/4 (${label}) on ${run.component_id} failed ${failures} times; slot skipped.`
+        : `[${run.id}] Exploit slot ${run.verifier_slot}/4 (${label}) on ${run.component_id} failed (attempt ${failures}/${MAX_RUN_ATTEMPTS}); slot will be retried.`,
+    });
     return;
   }
 
@@ -628,6 +762,105 @@ async function launchVerification(finding: db.FindingRow, slot: 1 | 2 | 3 | 4): 
   return runId;
 }
 
+type ExploitLaunch =
+  | { readonly status: "launched"; readonly runId: string }
+  | { readonly status: "duplicate" }
+  | { readonly status: "failed" };
+
+// A failed launch never rethrows: one broken slot can't starve discovery by aborting the tick loop.
+async function launchExploitation(finding: db.FindingRow, slot: 1 | 2 | 3 | 4): Promise<ExploitLaunch> {
+  const env = getEnv();
+  const model = verifierModel(slot);
+  const label = modelLabel(model);
+  const runId = `exp_${randomUUID().slice(0, 12)}`;
+  const startedAtMs = Date.now();
+  let runCreated = false;
+  let sandboxId: string | undefined;
+  try {
+    await db.createRun({
+      id: runId,
+      componentId: finding.component_id,
+      findingId: finding.id,
+      stage: "exploitation",
+      engine: "pi",
+      verifierSlot: slot,
+      model,
+      thinkingLevel: env.AI_THINKING_LEVEL,
+      commitSha: finding.commit_sha,
+      summary: `Exploit slot ${slot}/4 (${label}) launched for ${finding.component_id}.`,
+      sandboxCostCeilingUsd: sandboxCostCeilingUsd({
+        vcpus: sandbox.EXPLOIT_SANDBOX.vcpus,
+        durationMs: sandbox.EXPLOIT_SANDBOX.timeoutMs,
+      }),
+    });
+    runCreated = true;
+    const verifiedCallChain = await db.getVerifiedCallChain(finding.id);
+    sandboxId = await sandbox.startExploitSandbox({
+      runId,
+      finding: {
+        id: finding.id,
+        componentId: finding.component_id,
+        title: finding.title,
+        severity: finding.severity,
+        filePath: finding.file_path,
+        symbolName: finding.symbol_name,
+        summary: finding.summary,
+        callChain: finding.call_chain,
+        verifiedCallChain,
+        commitSha: finding.commit_sha,
+      },
+      model,
+    });
+    await db.attachSandbox(runId, sandboxId);
+    await db.updateReportExploitStatus({ findingId: finding.id, status: "attempting" });
+    await postFactoryMessage({
+      channel: "verification",
+      actor: "orchestrator",
+      kind: "exploit_started",
+      text: `[${runId}] Launched ${label} as exploit slot ${slot}/4 in sandbox ${sandboxId} for ${finding.component_id}.`,
+    });
+    return { status: "launched", runId };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    // A unique-index conflict means an overlapping tick already owns this slot; nothing to settle.
+    const duplicate = message.includes("idx_audit_runs_active_exploit");
+    if (sandboxId) await sandbox.stopSandbox(sandboxId);
+    if (runCreated) {
+      // The reservation only stands while a sandbox can actually burn it.
+      await db.settleSandboxCost(
+        runId,
+        sandboxId
+          ? sandboxCostCeilingUsd({
+              vcpus: sandbox.EXPLOIT_SANDBOX.vcpus,
+              durationMs: Date.now() - startedAtMs + 60_000,
+            })
+          : 0,
+      );
+      await db.finishRun({
+        runId,
+        status: "failed",
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedInputTokens: 0,
+        costUsd: 0,
+        summary: `Exploit slot ${slot}/4 (${label}) failed to launch.`,
+        error: message,
+      });
+    }
+    if (duplicate) return { status: "duplicate" };
+    console.error(`[pipeline] exploit slot ${slot} launch failed for ${finding.id}:`, error);
+    // A counted launch failure can be the last thing the round was waiting for; settle before posting.
+    await settleExploitation(finding.id);
+    await postFactoryMessage({
+      channel: "verification",
+      actor: "orchestrator",
+      kind: "run_failed",
+      text: `[${runId}] Exploit slot ${slot}/4 (${label}) on ${finding.component_id} failed to launch: ${message.slice(0, 400)}`,
+    });
+    return { status: "failed" };
+  }
+}
+
 // Models still owed a run by a scan in progress come before starting a new scan.
 async function nextDiscovery(
   headSha: string | null,
@@ -668,6 +901,17 @@ export async function tick(): Promise<{
   }
 
   const stillRunning = await db.activeRuns();
+  // A settle that crashed mid-round leaves the candidate exploiting with no active run to close it.
+  const activeFindingIds = new Set(
+    stillRunning.filter((r) => r.finding_id).map((r) => r.finding_id),
+  );
+  for (const finding of await db.listExploitingFindings()) {
+    if (activeFindingIds.has(finding.id)) continue;
+    await settleExploitation(finding.id).catch((error) =>
+      console.error(`[pipeline] failed settling exploitation for ${finding.id}:`, error),
+    );
+  }
+
   const gate = await evaluateCurrentLaunchGate(settings, stillRunning.length);
 
   if (!gate.allowed) {
@@ -687,6 +931,14 @@ export async function tick(): Promise<{
       const nextVerify = await db.nextPendingVerificationSlot();
       if (nextVerify) {
         started.push(await launchVerification(nextVerify.finding, nextVerify.slot));
+        continue;
+      }
+      const nextExploit = await db.nextPendingExploitSlot(MAX_RUN_ATTEMPTS);
+      if (nextExploit) {
+        const launch = await launchExploitation(nextExploit.finding, nextExploit.slot);
+        // A failed slot is still free, so retrying inside this tick would spin on it. The next tick retries.
+        if (launch.status === "failed") break;
+        if (launch.status === "launched") started.push(launch.runId);
         continue;
       }
       const next = await nextDiscovery(commitSha);

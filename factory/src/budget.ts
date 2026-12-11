@@ -91,6 +91,48 @@ export function evaluateLaunchGate(input: LaunchGateInput): LaunchGateDecision {
   return { allowed: true };
 }
 
+export type ExploitOutcome = "exploited" | "not_reproduced" | "refused" | "inconclusive";
+
+export interface ExploitSlotState {
+  readonly slot: number;
+  // Set when a run finished with a verdict; absent while the slot is unlaunched or only failed so far.
+  readonly outcome?: ExploitOutcome;
+  // True once the slot burned through its failed-attempt cap without a verdict.
+  readonly exhausted: boolean;
+}
+
+export interface ExploitSummary {
+  readonly status: "pending" | "confirmed" | "not_reproduced";
+  readonly exploitedSlot?: number;
+  readonly summary: string;
+}
+
+// One successful reproduction is enough to call a candidate practically confirmed; everything short of
+// that keeps the slot open until it returns a verdict or exhausts its attempts.
+export function summarizeExploitSlots(slots: readonly ExploitSlotState[]): ExploitSummary {
+  const exploited = slots.filter((s) => s.outcome === "exploited").map((s) => s.slot);
+  if (exploited.length > 0) {
+    const slot = Math.min(...exploited);
+    return {
+      status: "confirmed",
+      exploitedSlot: slot,
+      summary: `Reproduced in a live sandbox by exploit slot ${slot}.`,
+    };
+  }
+  const open = slots.some((s) => s.outcome === undefined && !s.exhausted);
+  if (open) {
+    return { status: "pending", summary: "Exploitation attempts still running or scheduled." };
+  }
+  const tally = (outcome: ExploitOutcome) => slots.filter((s) => s.outcome === outcome).length;
+  const failed = slots.filter((s) => s.exhausted && s.outcome === undefined).length;
+  return {
+    status: "not_reproduced",
+    summary:
+      `No slot reproduced the issue (${tally("not_reproduced")} not reproduced, ` +
+      `${tally("refused")} refused, ${tally("inconclusive")} inconclusive, ${failed} exhausted).`,
+  };
+}
+
 export type Severity = "critical" | "high" | "medium" | "low" | "info";
 export type DiscoveryAction = "verify" | "log_medium" | "discard";
 

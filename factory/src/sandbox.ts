@@ -6,6 +6,7 @@ import { buildPiModelsJson, piModelRef, type ModelId } from "./models.ts";
 import { PI_PACKAGE, piRunCommands, piSandboxFiles } from "./pi-run.ts";
 import {
   buildDiscoveryPromptAppend,
+  buildExploitPrompt,
   buildVerificationPrompt,
   type CandidateFindingContext,
 } from "./prompts.ts";
@@ -29,6 +30,10 @@ export interface SandboxPollResult {
 
 export const DISCOVERY_SANDBOX: SandboxShape = { vcpus: 4, timeoutMs: 45 * 60_000 };
 export const VERIFICATION_SANDBOX: SandboxShape = { vcpus: 4, timeoutMs: 25 * 60_000 };
+// The broker caps at 45 minutes; the measured toolchain (apt + clone + full build + initdb) takes ~4.
+export const EXPLOIT_SANDBOX: SandboxShape = { vcpus: 4, timeoutMs: 45 * 60_000 };
+// The agent needs at least this much of the sandbox lifetime after the build or the run fails loudly.
+const EXPLOIT_MIN_AGENT_SECONDS = 600;
 
 interface BrokerPayload {
   action: "start" | "poll" | "stop" | "log";
@@ -108,6 +113,67 @@ ${piRunCommands({ modelRef: input.modelRef, thinking: input.thinking, promptFile
 }
 
 const SANDBOX_ALLOWED_HOSTS = ["github.com", "objects.githubusercontent.com", "registry.npmjs.org"];
+// Ubuntu archive hosts serve apt over plain HTTP; the sandbox firewall only proxies HTTPS, so the
+// exploit script rewrites the sources to https:// before installing the build toolchain.
+const APT_ALLOWED_HOSTS = ["archive.ubuntu.com", "security.ubuntu.com"];
+
+// Stage 3 needs a live server, not just the source: install the toolchain, build PostgreSQL with
+// assertions, start a socket-only instance, then hand the agent whatever time is left.
+function exploitSandboxScript(input: {
+  repo: string;
+  commitSha: string;
+  modelRef: string;
+  thinking: string;
+  promptFile: string;
+  timeoutMs: number;
+}): string {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+START=$(date +%s)
+mkdir -p /tmp/out ~/.pi/agent
+exec > /tmp/out/run.log 2>&1
+trap 'code=$?; echo "$code" > /tmp/out/status.tmp && mv /tmp/out/status.tmp /tmp/out/status' EXIT
+
+export DEBIAN_FRONTEND=noninteractive
+echo "[pg-sentinel] Installing the build toolchain"
+sudo -n sed -i "s|http://|https://|g" /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
+sudo -n apt-get update -qq
+sudo -n apt-get install -y -qq build-essential bison flex pkg-config libssl-dev zlib1g-dev libxml2-dev uuid-dev >/dev/null
+
+cp /tmp/config/models.json ~/.pi/agent/models.json
+export PI_CODING_AGENT_DIR="$HOME/.pi/agent"
+
+echo "[pg-sentinel] Installing ${PI_PACKAGE}"
+npm install --no-audit --no-fund --prefix /tmp/tools ${PI_PACKAGE} >/tmp/out/npm-install.log 2>&1
+export PATH="/tmp/tools/node_modules/.bin:$PATH"
+
+echo "[pg-sentinel] Checking out ${input.repo} @ ${input.commitSha}"
+${checkoutCommands(input.repo, input.commitSha, 1)}
+
+echo "[pg-sentinel] Building PostgreSQL (assertions enabled)"
+cd /tmp/postgres
+# SSL, zlib, libxml, and uuid are in so TLS, XML, and the contrib modules can be reproduced too.
+./configure --prefix=/tmp/pgsql --without-readline --without-icu --with-zlib --with-ssl=openssl --with-libxml --with-libuuid --enable-debug --enable-cassert >/tmp/out/configure.log 2>&1
+make -j4 -s >/tmp/out/make.log 2>&1
+make install -s >/tmp/out/install.log 2>&1
+make -C contrib -j4 -s >/tmp/out/make-contrib.log 2>&1 || echo "[pg-sentinel] contrib build incomplete; continuing with the core server"
+make -C contrib install -s >>/tmp/out/make-contrib.log 2>&1 || echo "[pg-sentinel] contrib install incomplete; continuing with the core server"
+
+echo "[pg-sentinel] Starting a socket-only PostgreSQL instance"
+/tmp/pgsql/bin/initdb -D /tmp/pgdata -U postgres --auth=trust >/tmp/out/initdb.log 2>&1
+/tmp/pgsql/bin/pg_ctl -D /tmp/pgdata -o "-k /tmp -p 55432 -c listen_addresses=''" -l /tmp/out/pg.log -w start >/dev/null 2>&1
+
+# A build that ate the run's budget must fail, not return a starved "inconclusive".
+LEFT=$(( ${Math.floor(input.timeoutMs / 1000) - 180} - ( $(date +%s) - START ) ))
+if [ "$LEFT" -lt ${EXPLOIT_MIN_AGENT_SECONDS} ]; then
+  echo "[pg-sentinel] build left only \${LEFT}s for the agent (need ${EXPLOIT_MIN_AGENT_SECONDS})"
+  exit 1
+fi
+DEADLINE=$(( $(date +%s) + LEFT ))
+
+echo "[pg-sentinel] Exploit confirmation with pi (${input.modelRef}, thinking=${input.thinking})"
+${piRunCommands({ modelRef: input.modelRef, thinking: input.thinking, promptFile: input.promptFile })}`;
+}
 
 export async function startDiscoverySandbox(input: {
   runId: string;
@@ -211,6 +277,43 @@ export async function startVerificationSandbox(input: {
       },
       allowedHosts: [gatewayHost, ...SANDBOX_ALLOWED_HOSTS],
       ...VERIFICATION_SANDBOX,
+    },
+  });
+
+  return response.sandboxId;
+}
+
+export async function startExploitSandbox(input: {
+  runId: string;
+  finding: CandidateFindingContext & { verifiedCallChain?: string | null };
+  model: ModelId;
+}): Promise<string> {
+  const env = getEnv();
+  const gatewayHost = new URL(env.NEON_AI_GATEWAY_BASE_URL).hostname;
+
+  const response = await callSandboxBroker<{ sandboxId: string }>({
+    action: "start",
+    request: {
+      runId: input.runId,
+      files: {
+        "/tmp/config/models.json": buildPiModelsJson(env.NEON_AI_GATEWAY_BASE_URL, input.model),
+        "/tmp/config/exploit-prompt.md": buildExploitPrompt(input.finding),
+        ...piSandboxFiles(),
+      },
+      script: exploitSandboxScript({
+        repo: env.TARGET_REPO,
+        commitSha: input.finding.commitSha,
+        modelRef: piModelRef(input.model),
+        thinking: env.AI_THINKING_LEVEL,
+        promptFile: "/tmp/config/exploit-prompt.md",
+        timeoutMs: EXPLOIT_SANDBOX.timeoutMs,
+      }),
+      env: {
+        NEON_AI_GATEWAY_TOKEN: env.NEON_AI_GATEWAY_TOKEN,
+        NEON_AI_GATEWAY_BASE_URL: env.NEON_AI_GATEWAY_BASE_URL,
+      },
+      allowedHosts: [gatewayHost, ...SANDBOX_ALLOWED_HOSTS, ...APT_ALLOWED_HOSTS],
+      ...EXPLOIT_SANDBOX,
     },
   });
 

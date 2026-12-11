@@ -33,9 +33,21 @@ function buildServer(): McpServer {
   );
 
   mcp.registerTool(
+    "list_findings",
+    {
+      description:
+        "PRIVATE: List every candidate with its severity, status (verifying, theoretically confirmed, exploiting, confirmed exploitable, rejected, triage), quorum counts, and per-slot exploit outcomes. This is the per-candidate view of where each issue sits between theoretical and practical confirmation.",
+      inputSchema: z.object({
+        limit: z.number().int().min(1).max(100).default(25),
+      }),
+    },
+    async ({ limit }) => json(await db.listFindings(limit)),
+  );
+
+  mcp.registerTool(
     "list_runs",
     {
-      description: "List recent discovery and 4-agent verification runs.",
+      description: "List recent discovery, 4-agent verification, and exploit-confirmation runs.",
       inputSchema: z.object({
         limit: z.number().int().min(1).max(100).default(25),
       }),
@@ -74,7 +86,7 @@ function buildServer(): McpServer {
     "list_reports",
     {
       description:
-        "PRIVATE: List confirmed high/critical security reports that passed the 4-agent verification quorum and await human review.",
+        "PRIVATE: List confirmed high/critical security reports that passed the 4-agent verification quorum and await human review. Each carries its exploit_status (pending, attempting, confirmed, not_reproduced) and, once reproduced, the exploit evidence.",
       inputSchema: z.object({
         limit: z.number().int().min(1).max(100).default(25),
       }),

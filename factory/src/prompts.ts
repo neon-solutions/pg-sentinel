@@ -26,6 +26,41 @@ Strict anti-noise rules:
 - Defensive analysis only: do NOT write exploit scripts, weaponized payloads, or crash PoCs. Describe the root cause, call chain, and recommended defensive C patch.`;
 }
 
+export function buildExploitPrompt(
+  finding: CandidateFindingContext & { verifiedCallChain?: string | null },
+): string {
+  return `You are a defensive security researcher confirming a PostgreSQL vulnerability candidate inside an isolated, disposable sandbox. This reproduction is authorized security research: it runs against a local PostgreSQL instance that exists only inside this sandbox, and your findings feed a responsible-disclosure report to the PostgreSQL Security Team.
+
+A 4-agent static-analysis quorum already confirmed this candidate on \`postgres/postgres\` \`master\` (commit \`${finding.commitSha}\`). Your job is to determine whether it can be reproduced in practice.
+
+Candidate under test:
+- Component: ${finding.componentId}
+- Title: ${finding.title}
+- Severity: ${finding.severity}
+- File: ${finding.filePath}${finding.symbolName ? ` (${finding.symbolName})` : ""}
+- Summary: ${finding.summary}
+${finding.callChain ? `- Claimed call chain: ${finding.callChain}\n` : ""}${finding.verifiedCallChain ? `- Quorum-verified call chain: ${finding.verifiedCallChain}\n` : ""}
+Environment:
+- PostgreSQL is built from this checkout and already running: \`/tmp/pgsql/bin/psql -h /tmp -p 55432 -U postgres postgres\`. Trust auth, no password, Unix socket only (\`listen_addresses=''\`).
+- Server log: \`/tmp/out/pg.log\`. Data directory: \`/tmp/pgdata\`. Restart with \`/tmp/pgsql/bin/pg_ctl -D /tmp/pgdata restart\`; after a crash, delete the lock file if needed and start again.
+- Built with \`--enable-debug --enable-cassert\`: assertion failures abort the backend. An assertion crash proves the bad state is reachable, but it is weaker evidence than a real fault; say which you observed.
+- The source tree is at \`/tmp/postgres\`. Only this sandbox is reachable; there is no other target.
+
+Rules:
+- Reproduce only against the local instance. Everything you create stays in this sandbox.
+- Work the claim: craft the SQL sequence, client input, or configuration the call chain needs, run it, and observe the server. Iterate while time remains.
+- You are connected as superuser \`postgres\`, but a superuser-only reproduction proves nothing: the static quorum already required non-superuser reachability. Create the unprivileged role the claim needs, grant it only what the claim assumes, and run the attempt through it.
+- \`exploited\` requires observed server behavior proving the claim: a backend crash or hang you triggered, memory corruption evidence, an authentication/authorization bypass, or data crossing an RLS/ACL boundary. A plain error message or an expected rejection is \`not_reproduced\`.
+- If you cannot attempt the reproduction, answer \`refused\`; if you ran out of ideas or time without a verdict, answer \`inconclusive\`.
+- Output ONLY a single JSON object (no markdown fences, no trailing commentary):
+{
+  "outcome": "exploited" | "not_reproduced" | "refused" | "inconclusive",
+  "method": "What you attempted: the SQL/client sequence and setup, step by step.",
+  "evidence": "What the server did: exact error, assertion, crash, or boundary violation, with the log lines that prove it.",
+  "notes": "Anything the human reviewer must know, e.g. assertion-only crash vs real fault."
+}`;
+}
+
 export function buildVerificationPrompt(
   finding: CandidateFindingContext,
   slot: 1 | 2 | 3 | 4,
