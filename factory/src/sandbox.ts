@@ -411,11 +411,12 @@ export async function readSandboxLog(sandboxId: string): Promise<string> {
   return maskSecrets(res.logTail ?? "");
 }
 
-export async function stopSandbox(sandboxId: string): Promise<void> {
-  await callSandboxBroker<{ stopped: boolean }>({
-    action: "stop",
-    sandboxId,
-  }).catch((error) => {
+export async function stopSandbox(sandboxId: string): Promise<boolean> {
+  try {
+    const res = await callSandboxBroker<{ stopped: boolean }>({ action: "stop", sandboxId });
+    return res.stopped === true;
+  } catch (error) {
     console.error(`[sandbox] failed to stop ${sandboxId}:`, error);
-  });
+    return false;
+  }
 }

@@ -458,6 +458,14 @@ export async function createRun(input: {
   return rows[0]!;
 }
 
+export async function settleSandboxCost(runId: string, costUsd: number): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `UPDATE audit_runs SET sandbox_cost_ceiling_usd = LEAST(sandbox_cost_ceiling_usd, $2) WHERE id = $1`,
+    [runId, costUsd],
+  );
+}
+
 export async function attachSandbox(runId: string, sandboxId: string): Promise<void> {
   await ensureSchema();
   await getPool().query(`UPDATE audit_runs SET sandbox_id = $2 WHERE id = $1`, [runId, sandboxId]);

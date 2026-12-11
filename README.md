@@ -21,7 +21,7 @@ An open-source, autonomous security audit factory for `postgres/postgres` (`mast
 | Persistence | Lakebase Postgres (`factory/src/db.ts`) with strict separation between public counters and private findings/reports |
 | Agent Communication | Embedded `message-layer` on Postgres (`/ml/v1/*`) with public operational channels (`#factory-control`, `#scan-runs`, `#verification`) and private `#escalations` |
 | LLM Inference | Neon AI Gateway (`gemini-4-neon`, high thinking) with rolling 60-second input TPM gating (`480k` ceiling inside the `600k` verified model cap) and daily/total USD caps |
-| Execution Sandboxes | Vercel Enterprise Sandboxes (`@vercel/sandbox`) brokered via `POST /api/internal/sandbox` using `VERCEL_OIDC_TOKEN`. Each launch reserves its worst-case cost (all vCPUs busy for the full timeout, plus 1 GB transfer), and new runs stop once 31-day reservations reach 90% of `VERCEL_MONTHLY_BUDGET_USD` (default `10000`) |
+| Execution Sandboxes | Vercel Enterprise Sandboxes (`@vercel/sandbox`) brokered via `POST /api/internal/sandbox` using `VERCEL_OIDC_TOKEN`. Each launch reserves its worst-case cost (all vCPUs busy for the full timeout, plus 0.1 GB transfer), lowered to the run's wall time once its sandbox is confirmed stopped. New runs stop once 31-day reservations reach 90% of `VERCEL_MONTHLY_BUDGET_USD` (default `10000`) |
 | Live Dashboard | Next.js 16 + Tailwind CSS + Neon Realtime (`web/`) showing run counts, AI Gateway spend, TPM headroom, component matrix, and aggregate counts only |
 
 ## Responsible disclosure

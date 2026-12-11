@@ -339,7 +339,7 @@ async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
       summary: `Run timed out after ${Math.round(RUN_TIMEOUT_MS / 60_000)}m.`,
       error: "timeout",
     });
-    if (run.sandbox_id) await sandbox.stopSandbox(run.sandbox_id);
+    await stopAndSettleSandbox(run);
     if (run.stage === "discovery") await db.setComponentStatus(run.component_id, "queued");
     await postFactoryMessage({
       channel: "factory-control",
@@ -386,8 +386,19 @@ async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
       text: `[${run.id}] ${run.stage} run on ${run.component_id} failed; component returned to queue.`,
     });
   } finally {
-    await sandbox.stopSandbox(run.sandbox_id);
+    await stopAndSettleSandbox(run);
   }
+}
+
+// Lowers the run's launch reservation to its wall time once the sandbox is confirmed
+// stopped. If the stop fails, the full-timeout reservation stays.
+async function stopAndSettleSandbox(run: db.AuditRunRow): Promise<void> {
+  if (!run.sandbox_id) return;
+  if (!(await sandbox.stopSandbox(run.sandbox_id))) return;
+  const shape = run.stage === "discovery" ? sandbox.DISCOVERY_SANDBOX : sandbox.VERIFICATION_SANDBOX;
+  // Memory bills in 1-minute increments; the extra minute covers rounding and teardown.
+  const billedMs = Math.min(shape.timeoutMs, Date.now() - run.created_at.getTime() + 60_000);
+  await db.settleSandboxCost(run.id, sandboxCostCeilingUsd({ vcpus: shape.vcpus, timeoutMs: billedMs }));
 }
 
 async function evaluateCurrentLaunchGate(

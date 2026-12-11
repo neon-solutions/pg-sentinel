@@ -53,8 +53,8 @@ describe("budget & TPM gating", () => {
   });
 
   it("prices a sandbox at full CPU for its whole timeout plus a transfer allowance", () => {
-    // 4 vCPU x 0.75 h x ($0.128 CPU + 2 GB x $0.0212) = $0.5112, + $0.15 transfer + $0.0000006 creation
-    expect(sandboxCostCeilingUsd({ vcpus: 4, timeoutMs: 45 * 60_000 })).toBe(0.6613);
+    // 4 vCPU x 0.75 h x ($0.128 CPU + 2 GB x $0.0212) = $0.5112, + $0.015 transfer + $0.0000006 creation
+    expect(sandboxCostCeilingUsd({ vcpus: 4, timeoutMs: 45 * 60_000 })).toBe(0.5263);
   });
 
   it("estimates USD spend accurately with cached input discount", () => {

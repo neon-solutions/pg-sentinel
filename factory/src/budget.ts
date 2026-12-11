@@ -35,8 +35,8 @@ export const VERCEL_SANDBOX_PRICING = {
   dataTransferPerGbUsd: 0.15,
 } as const;
 
-// Measured outbound transfer is under 1 MB per run; 1 GB keeps the ceiling an upper bound.
-const DATA_TRANSFER_ALLOWANCE_GB = 1;
+// Billed outbound transfer has been under 1 MB per run; 0.1 GB keeps the ceiling an upper bound.
+const DATA_TRANSFER_ALLOWANCE_GB = 0.1;
 
 export const VERCEL_BUDGET_STOP_RATIO = 0.9;
 
