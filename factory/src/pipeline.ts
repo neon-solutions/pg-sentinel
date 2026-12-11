@@ -5,6 +5,8 @@ import {
   estimateUsdCost,
   evaluateLaunchGate,
   evaluateQuorum,
+  type LaunchGateDecision,
+  sandboxCostCeilingUsd,
   type Severity,
   type VerificationVote,
 } from "./budget.ts";
@@ -388,7 +390,35 @@ async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
   }
 }
 
+async function evaluateCurrentLaunchGate(
+  settings: db.FactorySettingsRow,
+  runningCount: number,
+): Promise<LaunchGateDecision> {
+  const env = getEnv();
+  const budget = await db.getBudgetMetrics();
+  return evaluateLaunchGate({
+    paused: settings.paused,
+    runningCount,
+    maxConcurrentRuns: env.MAX_CONCURRENT_RUNS,
+    rollingInputTpm: budget.rollingInputTpm,
+    tpmInputCeiling: settings.tpm_input_ceiling,
+    dailySpendUsd: budget.dailySpendUsd,
+    dailyBudgetUsd: Number(settings.daily_budget_usd),
+    totalSpendUsd: budget.totalSpendUsd,
+    totalBudgetUsd: Number(settings.total_budget_usd),
+    vercelReserved31dUsd: budget.vercelReserved31dUsd,
+    vercelMonthlyBudgetUsd: env.VERCEL_MONTHLY_BUDGET_USD,
+  });
+}
+
 export async function triggerComponentScan(componentId: string): Promise<db.AuditRunRow> {
+  const [settings, running] = await Promise.all([db.getSettings(), db.activeRuns()]);
+  const gate = await evaluateCurrentLaunchGate(settings, running.length);
+  if (!gate.allowed) throw new Error(`Launch blocked: ${gate.reason}`);
+  return launchDiscovery(componentId);
+}
+
+async function launchDiscovery(componentId: string): Promise<db.AuditRunRow> {
   const env = getEnv();
   const component = getComponentById(componentId);
   if (!component) throw new Error(`Unknown component: ${componentId}`);
@@ -409,6 +439,7 @@ export async function triggerComponentScan(componentId: string): Promise<db.Audi
     thinkingLevel: env.AI_THINKING_LEVEL,
     commitSha,
     summary: `Deepsec discovery scan queued on ${component.name} (${commitSha.slice(0, 10)}).`,
+    sandboxCostCeilingUsd: sandboxCostCeilingUsd(sandbox.DISCOVERY_SANDBOX),
   });
 
   await db.setComponentStatus(component.id, "scanning");
@@ -465,18 +496,8 @@ export async function tick(): Promise<{
     );
   }
 
-  const [stillRunning, budget] = await Promise.all([db.activeRuns(), db.getBudgetMetrics()]);
-  const gate = evaluateLaunchGate({
-    paused: settings.paused,
-    runningCount: stillRunning.length,
-    maxConcurrentRuns: env.MAX_CONCURRENT_RUNS,
-    rollingInputTpm: budget.rollingInputTpm,
-    tpmInputCeiling: settings.tpm_input_ceiling,
-    dailySpendUsd: budget.dailySpendUsd,
-    dailyBudgetUsd: Number(settings.daily_budget_usd),
-    totalSpendUsd: budget.totalSpendUsd,
-    totalBudgetUsd: Number(settings.total_budget_usd),
-  });
+  const stillRunning = await db.activeRuns();
+  const gate = await evaluateCurrentLaunchGate(settings, stillRunning.length);
 
   if (!gate.allowed) {
     return {
@@ -506,6 +527,7 @@ export async function tick(): Promise<{
         thinkingLevel: env.AI_THINKING_LEVEL,
         commitSha: nextVerify.finding.commit_sha,
         summary: `Verification slot ${nextVerify.slot}/4 (${nextVerify.engine}) launched for ${nextVerify.finding.component_id}.`,
+        sandboxCostCeilingUsd: sandboxCostCeilingUsd(sandbox.VERIFICATION_SANDBOX),
       });
       try {
         const sandboxId = await sandbox.startVerificationSandbox({
@@ -554,7 +576,7 @@ export async function tick(): Promise<{
     if (!nextComp) break;
 
     try {
-      const launched = await triggerComponentScan(nextComp.id);
+      const launched = await launchDiscovery(nextComp.id);
       started.push(launched.id);
     } catch (error) {
       console.error(`[pipeline] failed launching discovery for ${nextComp.id}:`, error);
