@@ -65,6 +65,11 @@ describe("pi run extractor", () => {
         outputTokens: 10 + 87 + 35,
         cacheReadTokens: 17920,
         cacheWriteTokens: 2000,
+        calls: [
+          { input: 1200, output: 10, cacheRead: 0, cacheWrite: 0 },
+          { input: 17906, output: 87, cacheRead: 0, cacheWrite: 2000 },
+          { input: 136, output: 35, cacheRead: 17920, cacheWrite: 0 },
+        ],
       },
       output: { findings: [{ title: "Missing bounds check", severity: "high" }] },
     });

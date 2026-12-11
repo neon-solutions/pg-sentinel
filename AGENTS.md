@@ -3,7 +3,7 @@
 ## Repository layout
 
 - `neon.ts` — Neon project declaration (Lakebase Postgres, Neon AI Gateway, Neon Realtime, `factory` Neon Function, `* * * * *` cron Trigger).
-- `factory/` — Neon Function orchestrator (`src/index.ts`, `src/pipeline.ts`, `src/budget.ts`, `src/components.ts`, `src/db.ts`, `src/messaging.ts`, `src/sandbox.ts`, `src/pi-run.ts`, `src/prompts.ts`, `src/mcp.ts`) and Vitest suite (`tests/`).
+- `factory/` — Neon Function orchestrator (`src/index.ts`, `src/pipeline.ts`, `src/budget.ts`, `src/components.ts`, `src/db.ts`, `src/messaging.ts`, `src/sandbox.ts`, `src/pi-run.ts`, `src/models.ts`, `src/scan-plan.ts`, `src/prompts.ts`, `src/mcp.ts`) and Vitest suite (`tests/`).
 - `web/` — Next.js 16 dashboard using `@neon/realtime` + `@neon/realtime-react`, plus the authenticated Vercel Sandbox OIDC broker (`src/app/api/internal/sandbox/route.ts`).
 
 ## Hard invariants

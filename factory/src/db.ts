@@ -2,7 +2,9 @@ import { attachDatabasePool } from "@neon/functions";
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { PG_COMPONENTS, type PostgresComponent } from "./components.ts";
+import type { ScanRun } from "./scan-plan.ts";
 import { getEnv } from "./env.ts";
+import { MODELS } from "./models.ts";
 
 let sharedPool: Pool | undefined;
 let schemaReady: Promise<void> | undefined;
@@ -178,6 +180,16 @@ CREATE TABLE IF NOT EXISTS factory_feed (
 );
 
 CREATE INDEX IF NOT EXISTS idx_factory_feed_created_at ON factory_feed (created_at DESC);
+
+ALTER TABLE factory_settings ADD COLUMN IF NOT EXISTS models jsonb NOT NULL DEFAULT '[]';
+ALTER TABLE pg_components ADD COLUMN IF NOT EXISTS scan_commit_sha text;
+ALTER TABLE pg_components ADD COLUMN IF NOT EXISTS scan_started_at timestamptz;
+-- Scans started before per-model scans have no start time to collect their runs by.
+UPDATE pg_components SET status = 'queued' WHERE status = 'scanning' AND scan_started_at IS NULL;
+ALTER TABLE public_findings_ledger ADD COLUMN IF NOT EXISTS model text;
+-- Overlapping ticks can pick the same pending model; the second insert fails instead of launching a duplicate.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_runs_active_discovery ON audit_runs (component_id, model)
+  WHERE stage = 'discovery' AND status IN ('running', 'completing');
 `;
 
 export async function ensureSchema(): Promise<void> {
@@ -188,21 +200,28 @@ export async function ensureSchema(): Promise<void> {
       await pool.query(SCHEMA_SQL);
       await pool.query(
         `INSERT INTO factory_settings (
-           id, paused, target_repo, target_branch, model, thinking_level,
+           id, paused, target_repo, target_branch, thinking_level,
            daily_budget_usd, total_budget_usd, tpm_input_ceiling
          )
-         VALUES (1, false, $1, $2, $3, $4, $5, $6, $7)
+         VALUES (1, false, $1, $2, $3, $4, $5, $6)
          ON CONFLICT (id) DO NOTHING`,
         [
           env.TARGET_REPO,
           env.TARGET_BRANCH,
-          env.AI_MODEL,
           env.AI_THINKING_LEVEL,
           env.DAILY_BUDGET_USD,
           env.TOTAL_BUDGET_USD,
           env.TPM_INPUT_CEILING,
         ],
       );
+      // The public dashboard labels models from this copy of the configured list.
+      const models = env.AI_MODELS.map((id) => ({
+        id,
+        label: MODELS[id].label,
+        lab: MODELS[id].lab,
+        open_weights: MODELS[id].openWeights,
+      }));
+      await pool.query(`UPDATE factory_settings SET models = $1::jsonb WHERE id = 1`, [JSON.stringify(models)]);
       for (const component of PG_COMPONENTS) {
         await upsertComponent(pool, component);
       }
@@ -255,6 +274,8 @@ export interface ComponentRow {
   last_scanned_at: Date | null;
   runs_count: number;
   spend_usd: string;
+  scan_commit_sha: string | null;
+  scan_started_at: Date | null;
   updated_at: Date;
 }
 
@@ -371,37 +392,88 @@ export async function pickNextComponentForScan(commitSha: string): Promise<Compo
   return rows[0];
 }
 
-export async function setComponentStatus(
+export async function getComponent(componentId: string): Promise<ComponentRow | undefined> {
+  await ensureSchema();
+  const { rows } = await getPool().query<ComponentRow>(`SELECT * FROM pg_components WHERE id = $1`, [componentId]);
+  return rows[0];
+}
+
+// Returns undefined when the component is already scanning.
+export async function startComponentScan(componentId: string, commitSha: string): Promise<ComponentRow | undefined> {
+  await ensureSchema();
+  const { rows } = await getPool().query<ComponentRow>(
+    `UPDATE pg_components
+     SET status = 'scanning', scan_commit_sha = $2, scan_started_at = date_trunc('milliseconds', now()), updated_at = now()
+     WHERE id = $1 AND status <> 'scanning'
+     RETURNING *`,
+    [componentId, commitSha],
+  );
+  return rows[0];
+}
+
+export async function listScanningComponents(): Promise<ComponentRow[]> {
+  await ensureSchema();
+  const { rows } = await getPool().query<ComponentRow>(
+    `SELECT * FROM pg_components WHERE status = 'scanning' ORDER BY scan_started_at ASC`,
+  );
+  return rows;
+}
+
+export async function listScanRuns(componentId: string): Promise<ScanRun[]> {
+  await ensureSchema();
+  const { rows } = await getPool().query<{ model: string; status: ScanRun["status"]; had_sandbox: boolean }>(
+    `SELECT r.model, r.status, r.sandbox_id IS NOT NULL AS had_sandbox
+     FROM audit_runs r JOIN pg_components c ON c.id = r.component_id
+     WHERE r.component_id = $1 AND r.stage = 'discovery' AND r.created_at >= c.scan_started_at`,
+    [componentId],
+  );
+  return rows.map((r) => ({ model: r.model, status: r.status, hadSandbox: r.had_sandbox }));
+}
+
+const STATUS_FROM_FINDINGS = `CASE WHEN EXISTS (
+  SELECT 1 FROM findings f WHERE f.component_id = pg_components.id AND f.status = 'verifying'
+) THEN 'verifying' ELSE 'completed' END`;
+
+// Matching the start time keeps a stale decision about a finished scan from closing a newer one.
+// The start is stored at millisecond precision so it survives the round trip through a JS Date.
+export async function finishComponentScan(
   componentId: string,
-  status: string,
-  opts: {
-    commitSha?: string;
-    scanned?: boolean;
-    spendDeltaUsd?: number;
-    incrementRuns?: boolean;
-    // Verification results arrive after a newer discovery may have started on the component.
-    unlessScanning?: boolean;
-  } = {},
+  scanStartedAt: Date,
+  outcome: "scanned" | "failed",
 ): Promise<void> {
   await ensureSchema();
   await getPool().query(
     `UPDATE pg_components
-     SET status = CASE WHEN $7 AND status = 'scanning' THEN status ELSE $2 END,
-         last_commit_sha = COALESCE($3, last_commit_sha),
-         last_scanned_at = CASE WHEN $4 THEN now() ELSE last_scanned_at END,
-         spend_usd = spend_usd + $5,
-         runs_count = runs_count + CASE WHEN $6 THEN 1 ELSE 0 END,
+     SET status = CASE WHEN $3 = 'failed' THEN 'failed' ELSE ${STATUS_FROM_FINDINGS} END,
+         last_commit_sha = scan_commit_sha,
+         last_scanned_at = CASE WHEN $3 = 'scanned' THEN now() ELSE last_scanned_at END,
          updated_at = now()
+     WHERE id = $1 AND status = 'scanning' AND scan_started_at = $2`,
+    [componentId, scanStartedAt, outcome],
+  );
+}
+
+// A scan in progress owns the status until it finishes, and a failed scan keeps it until the next one.
+export async function refreshComponentStatus(componentId: string): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `UPDATE pg_components SET status = ${STATUS_FROM_FINDINGS}, updated_at = now()
+     WHERE id = $1 AND status NOT IN ('scanning', 'failed')`,
+    [componentId],
+  );
+}
+
+export async function addComponentSpend(
+  componentId: string,
+  costUsd: number,
+  opts: { completedRun: boolean },
+): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `UPDATE pg_components
+     SET spend_usd = spend_usd + $2, runs_count = runs_count + CASE WHEN $3 THEN 1 ELSE 0 END, updated_at = now()
      WHERE id = $1`,
-    [
-      componentId,
-      status,
-      opts.commitSha ?? null,
-      opts.scanned ?? false,
-      opts.spendDeltaUsd ?? 0,
-      opts.incrementRuns ?? false,
-      opts.unlessScanning ?? false,
-    ],
+    [componentId, costUsd, opts.completedRun],
   );
 }
 
@@ -491,17 +563,6 @@ export async function claimRunForCompletion(runId: string): Promise<boolean> {
   return rows.length === 1;
 }
 
-export async function countFailedDiscoveryRuns(componentId: string, commitSha: string): Promise<number> {
-  await ensureSchema();
-  const { rows } = await getPool().query<{ n: string }>(
-    `SELECT COUNT(*) AS n FROM audit_runs
-     WHERE component_id = $1 AND commit_sha = $2 AND stage = 'discovery' AND status = 'failed'
-       AND sandbox_id IS NOT NULL`,
-    [componentId, commitSha],
-  );
-  return Number(rows[0]!.n);
-}
-
 export async function countFailedVerificationRuns(findingId: string, slot: number): Promise<number> {
   await ensureSchema();
   const { rows } = await getPool().query<{ n: string }>(
@@ -562,13 +623,14 @@ export async function finishRun(input: {
 
   if (input.inputTokens > 0 || input.outputTokens > 0 || input.costUsd > 0) {
     const run = await getRun(input.runId);
+    if (!run) throw new Error(`Run ${input.runId} disappeared before its tokens were recorded`);
     await pool.query(
       `INSERT INTO token_ledger (id, run_id, model, input_tokens, output_tokens, cached_input_tokens, cost_usd)
        VALUES ($1, $2, $3, $4, $5, $6, $7)`,
       [
         `tok_${randomUUID().slice(0, 12)}`,
         input.runId,
-        run?.model ?? getEnv().AI_MODEL,
+        run.model,
         input.inputTokens,
         input.outputTokens,
         input.cachedInputTokens,
@@ -626,6 +688,7 @@ export async function getBudgetMetrics(): Promise<{
 export async function recordDiscoveryFinding(input: {
   componentId: string;
   discoveryRunId: string;
+  model: string;
   commitSha: string;
   fingerprint: string;
   severity: "critical" | "high" | "medium";
@@ -674,10 +737,10 @@ export async function recordDiscoveryFinding(input: {
 
   // Mirror ONLY non-sensitive count/status metadata into the public disclosure-safe table.
   await pool.query(
-    `INSERT INTO public_findings_ledger (id, component_id, severity, status)
-     VALUES ($1, $2, $3, $4)
+    `INSERT INTO public_findings_ledger (id, component_id, model, severity, status)
+     VALUES ($1, $2, $3, $4, $5)
      ON CONFLICT (id) DO NOTHING`,
-    [id, input.componentId, input.severity, input.status],
+    [id, input.componentId, input.model, input.severity, input.status],
   );
   return { id, inserted: true };
 }
@@ -708,7 +771,6 @@ export async function recordVerificationVote(input: {
   findingId: string;
   runId: string;
   slot: number;
-  engine: "deepsec" | "pi";
   verdict: "confirmed" | "rejected" | "uncertain";
   severity: string;
   confidence: number;
@@ -720,7 +782,7 @@ export async function recordVerificationVote(input: {
 }): Promise<
   Array<{
     slot: number;
-    engine: "deepsec" | "pi";
+    model: string;
     verdict: "confirmed" | "rejected" | "uncertain";
     severity: string;
     confidence: number;
@@ -754,7 +816,7 @@ export async function recordVerificationVote(input: {
       input.findingId,
       input.runId,
       input.slot,
-      input.engine,
+      "pi",
       input.verdict,
       input.severity,
       input.confidence,
@@ -767,7 +829,7 @@ export async function recordVerificationVote(input: {
   );
   const { rows } = await pool.query<{
     slot: number;
-    engine: "deepsec" | "pi";
+    model: string;
     verdict: "confirmed" | "rejected" | "uncertain";
     severity: string;
     confidence: string;
@@ -776,7 +838,11 @@ export async function recordVerificationVote(input: {
     reasoning: string;
     verified_call_chain: string | null;
     recommended_fix: string | null;
-  }>(`SELECT * FROM verification_votes WHERE finding_id = $1 ORDER BY slot ASC`, [input.findingId]);
+  }>(
+    `SELECT v.*, r.model FROM verification_votes v JOIN audit_runs r ON r.id = v.run_id
+     WHERE v.finding_id = $1 ORDER BY v.slot ASC`,
+    [input.findingId],
+  );
 
   const confirmedCount = rows.filter(
     (r) => r.verdict === "confirmed" && !r.superuser_only && r.reachable,
@@ -904,7 +970,7 @@ export async function getPublicSummary(): Promise<{
     targetRepo: string;
     targetBranch: string;
     lastCommitSha: string | null;
-    model: string;
+    models: string[];
     thinkingLevel: string;
     dailyBudgetUsd: number;
     totalBudgetUsd: number;
@@ -968,7 +1034,7 @@ export async function getPublicSummary(): Promise<{
       targetRepo: settings.target_repo,
       targetBranch: settings.target_branch,
       lastCommitSha: settings.last_commit_sha,
-      model: settings.model,
+      models: getEnv().AI_MODELS,
       thinkingLevel: settings.thinking_level,
       dailyBudgetUsd: Number(settings.daily_budget_usd),
       totalBudgetUsd: Number(settings.total_budget_usd),

@@ -2,6 +2,7 @@ import type { PostgresComponent } from "./components.ts";
 import { buildComponentInfoMarkdown } from "./components.ts";
 import type { SandboxShape } from "./budget.ts";
 import { getEnv } from "./env.ts";
+import { buildPiModelsJson, piModelRef, type ModelId } from "./models.ts";
 import { PI_PACKAGE, piRunCommands, piSandboxFiles } from "./pi-run.ts";
 import {
   buildDiscoveryPromptAppend,
@@ -65,55 +66,6 @@ async function callSandboxBroker<T>(payload: BrokerPayload): Promise<T> {
   return (await response.json()) as T;
 }
 
-function buildPiModelsJson(gatewayBaseUrl: string, modelId: string): string {
-  // Verified live on Neon AI Gateway:
-  // - Native /gemini/v1beta accepts thinkingConfig.thinkingLevel = "HIGH" with Authorization: Bearer.
-  // - Unified /v1/chat/completions works when reasoning_effort is omitted.
-  return JSON.stringify(
-    {
-      providers: {
-        neon: {
-          baseUrl: `${gatewayBaseUrl}/gemini/v1beta`,
-          api: "google-generative-ai",
-          apiKey: "$NEON_AI_GATEWAY_TOKEN",
-          headers: {
-            Authorization: "Bearer $NEON_AI_GATEWAY_TOKEN",
-          },
-          models: [
-            {
-              id: modelId,
-              reasoning: true,
-              input: ["text"],
-              contextWindow: 1_000_000,
-              maxTokens: 65_536,
-            },
-          ],
-        },
-        "neon-openai": {
-          baseUrl: `${gatewayBaseUrl}/v1`,
-          api: "openai-completions",
-          apiKey: "$NEON_AI_GATEWAY_TOKEN",
-          models: [
-            {
-              id: modelId,
-              reasoning: true,
-              input: ["text"],
-              contextWindow: 1_000_000,
-              maxTokens: 65_536,
-              compat: {
-                supportsReasoningEffort: false,
-                supportsDeveloperRole: false,
-              },
-            },
-          ],
-        },
-      },
-    },
-    null,
-    2,
-  );
-}
-
 // Fetch by SHA so a missing commit fails the run.
 function checkoutCommands(repo: string, commitSha: string, depth: number): string {
   return `git init --quiet /tmp/postgres
@@ -161,6 +113,7 @@ export async function startDiscoverySandbox(input: {
   runId: string;
   component: PostgresComponent;
   commitSha: string;
+  model: ModelId;
 }): Promise<string> {
   const env = getEnv();
   const gatewayHost = new URL(env.NEON_AI_GATEWAY_BASE_URL).hostname;
@@ -197,7 +150,7 @@ ${input.component.focusAreas.map((f) => `   - ${f}`).join("\n")}
     request: {
       runId: input.runId,
       files: {
-        "/tmp/config/models.json": buildPiModelsJson(env.NEON_AI_GATEWAY_BASE_URL, env.AI_MODEL),
+        "/tmp/config/models.json": buildPiModelsJson(env.NEON_AI_GATEWAY_BASE_URL, input.model),
         "/tmp/config/discovery-prompt.md": discoveryPrompt,
         ...piSandboxFiles(),
       },
@@ -206,7 +159,7 @@ ${input.component.focusAreas.map((f) => `   - ${f}`).join("\n")}
         repo: env.TARGET_REPO,
         commitSha: input.commitSha,
         depth: 1,
-        modelRef: `neon/${env.AI_MODEL}`,
+        modelRef: piModelRef(input.model),
         thinking: env.AI_THINKING_LEVEL,
         promptFile: "/tmp/config/discovery-prompt.md",
         timeoutMs: DISCOVERY_SANDBOX.timeoutMs,
@@ -227,6 +180,7 @@ export async function startVerificationSandbox(input: {
   runId: string;
   finding: CandidateFindingContext;
   slot: 1 | 2 | 3 | 4;
+  model: ModelId;
 }): Promise<string> {
   const env = getEnv();
   const gatewayHost = new URL(env.NEON_AI_GATEWAY_BASE_URL).hostname;
@@ -236,7 +190,7 @@ export async function startVerificationSandbox(input: {
     request: {
       runId: input.runId,
       files: {
-        "/tmp/config/models.json": buildPiModelsJson(env.NEON_AI_GATEWAY_BASE_URL, env.AI_MODEL),
+        "/tmp/config/models.json": buildPiModelsJson(env.NEON_AI_GATEWAY_BASE_URL, input.model),
         "/tmp/config/verify-prompt.md": buildVerificationPrompt(input.finding, input.slot),
         ...piSandboxFiles(),
       },
@@ -246,7 +200,7 @@ export async function startVerificationSandbox(input: {
         commitSha: input.finding.commitSha,
         // The call-chain verifier checks recent history for an existing fix.
         depth: 25,
-        modelRef: `neon/${env.AI_MODEL}`,
+        modelRef: piModelRef(input.model),
         thinking: env.AI_THINKING_LEVEL,
         promptFile: "/tmp/config/verify-prompt.md",
         timeoutMs: VERIFICATION_SANDBOX.timeoutMs,

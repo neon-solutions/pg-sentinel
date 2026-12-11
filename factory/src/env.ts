@@ -1,4 +1,15 @@
 import { z } from "zod";
+import { MODEL_IDS } from "./models.ts";
+
+const modelListSchema = z
+  .string()
+  .transform((value) => value.split(",").map((id) => id.trim()).filter(Boolean))
+  .pipe(
+    z
+      .array(z.enum(MODEL_IDS))
+      .min(1)
+      .refine((ids) => new Set(ids).size === ids.length, "AI_MODELS lists a model more than once"),
+  );
 
 const envSchema = z.object({
   DATABASE_URL: z.string().min(1),
@@ -15,9 +26,9 @@ const envSchema = z.object({
     .regex(/^[\w.-]+\/[\w.-]+$/, "TARGET_REPO must be owner/repo")
     .default("postgres/postgres"),
   TARGET_BRANCH: z.string().min(1).default("master"),
-  AI_MODEL: z.string().min(1).default("gemini-4-neon"),
+  AI_MODELS: modelListSchema.default([...MODEL_IDS]),
   AI_THINKING_LEVEL: z.enum(["minimal", "low", "medium", "high", "xhigh"]).default("high"),
-  MAX_CONCURRENT_RUNS: z.coerce.number().int().min(1).max(8).default(2),
+  MAX_CONCURRENT_RUNS: z.coerce.number().int().min(1).max(8).default(8),
   TPM_INPUT_CEILING: z.coerce.number().int().min(50_000).max(1_200_000).default(450_000),
   DAILY_BUDGET_USD: z.coerce.number().positive().default(500),
   TOTAL_BUDGET_USD: z.coerce.number().positive().default(50_000),

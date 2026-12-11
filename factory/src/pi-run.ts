@@ -95,12 +95,21 @@ const piRunSummarySchema = z.object({
   ),
 });
 
+// One model request, as pi reports it: `input` excludes cached prompt tokens.
+export interface PiCallUsage {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+}
+
 export interface PiUsage {
   // Every prompt token, cached or not.
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly cacheReadTokens: number;
   readonly cacheWriteTokens: number;
+  readonly calls: readonly PiCallUsage[];
 }
 
 export const NO_USAGE: PiUsage = {
@@ -108,6 +117,7 @@ export const NO_USAGE: PiUsage = {
   outputTokens: 0,
   cacheReadTokens: 0,
   cacheWriteTokens: 0,
+  calls: [],
 };
 
 export type PiRunOutcome<T> =
@@ -130,21 +140,19 @@ function parseTrailingJsonObject(text: string): unknown {
 export function readPiRun<T>(resultJson: string, outputSchema: z.ZodType<T>): PiRunOutcome<T> {
   const summary = piRunSummarySchema.parse(JSON.parse(resultJson));
 
-  let uncachedInput = 0;
-  let outputTokens = 0;
-  let cacheReadTokens = 0;
-  let cacheWriteTokens = 0;
-  for (const { usage } of summary.messages) {
-    uncachedInput += usage[0];
-    outputTokens += usage[1];
-    cacheReadTokens += usage[2];
-    cacheWriteTokens += usage[3];
-  }
+  const calls = summary.messages.map(({ usage: [input, output, cacheRead, cacheWrite] }) => ({
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+  }));
+  const sum = (key: keyof PiCallUsage) => calls.reduce((total, call) => total + call[key], 0);
   const usage: PiUsage = {
-    inputTokens: uncachedInput + cacheReadTokens + cacheWriteTokens,
-    outputTokens,
-    cacheReadTokens,
-    cacheWriteTokens,
+    inputTokens: sum("input") + sum("cacheRead") + sum("cacheWrite"),
+    outputTokens: sum("output"),
+    cacheReadTokens: sum("cacheRead"),
+    cacheWriteTokens: sum("cacheWrite"),
+    calls,
   };
   const fail = (error: string): PiRunOutcome<T> => ({ ok: false, usage, error });
 
