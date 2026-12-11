@@ -195,11 +195,12 @@ function Stats({
   const scanned = components.filter((c) => c.last_scanned_at).length;
   const inProgress = components.filter((c) => c.status === "scanning").length;
   const confirmed = findingCounts?.confirmed ?? 0;
+  const exploited = findingCounts?.exploited ?? 0;
   const verifying = findingCounts?.verifying ?? 0;
   const medium = findingCounts?.medium ?? 0;
 
   return (
-    <section className="grid grid-cols-2 gap-px border-y border-line bg-line lg:grid-cols-5">
+    <section className="grid grid-cols-2 gap-px border-y border-line bg-line lg:grid-cols-6">
       <Stat label="Completed runs" value={String(completedRuns)} detail={`${activeRuns} running now`} />
       <Stat
         label="AI Gateway spend"
@@ -224,6 +225,11 @@ function Stats({
         label="Confirmed findings"
         value={String(confirmed)}
         detail={`${verifying} in verification · ${medium} medium`}
+      />
+      <Stat
+        label="Reproduced in sandbox"
+        value={String(exploited)}
+        detail="of the confirmed"
         className="col-span-2 lg:col-span-1"
       />
     </section>

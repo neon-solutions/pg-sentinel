@@ -4,6 +4,7 @@ import {
   evaluateLaunchGate,
   evaluateQuorum,
   sandboxCostCeilingUsd,
+  summarizeExploitSlots,
 } from "../src/budget.ts";
 import { PG_COMPONENTS, buildComponentInfoMarkdown, getComponentById } from "../src/components.ts";
 
@@ -76,6 +77,43 @@ describe("budget & TPM gating", () => {
       { slot: 4, verdict: "confirmed", severity: "high", confidence: 0.8, superuserOnly: false, reachable: true },
     ]);
     expect(superuserDowngraded.status).toBe("rejected");
+  });
+});
+
+describe("exploit slot summary", () => {
+  it("stays pending while any slot has neither a verdict nor exhausted attempts", () => {
+    const summary = summarizeExploitSlots([
+      { slot: 1, outcome: "not_reproduced", exhausted: false },
+      { slot: 2, outcome: undefined, exhausted: false },
+      { slot: 3, outcome: undefined, exhausted: true },
+      { slot: 4, outcome: "refused", exhausted: false },
+    ]);
+    expect(summary.status).toBe("pending");
+  });
+
+  it("confirms on the first reproduced slot even while other slots are still open", () => {
+    const summary = summarizeExploitSlots([
+      { slot: 1, outcome: "not_reproduced", exhausted: false },
+      { slot: 2, outcome: "exploited", exhausted: false },
+      { slot: 3, outcome: undefined, exhausted: false },
+      { slot: 4, outcome: "exploited", exhausted: false },
+    ]);
+    expect(summary.status).toBe("confirmed");
+    expect(summary.exploitedSlot).toBe(2);
+  });
+
+  it("closes as not_reproduced only when every slot returned a verdict or exhausted", () => {
+    const summary = summarizeExploitSlots([
+      { slot: 1, outcome: "not_reproduced", exhausted: false },
+      { slot: 2, outcome: "refused", exhausted: false },
+      { slot: 3, outcome: "inconclusive", exhausted: false },
+      { slot: 4, outcome: undefined, exhausted: true },
+    ]);
+    expect(summary.status).toBe("not_reproduced");
+    expect(summary.summary).toContain("1 not reproduced");
+    expect(summary.summary).toContain("1 refused");
+    expect(summary.summary).toContain("1 inconclusive");
+    expect(summary.summary).toContain("1 exhausted");
   });
 });
 

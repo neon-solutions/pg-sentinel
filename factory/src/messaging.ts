@@ -14,6 +14,7 @@ export type FactoryActorName =
   | "orchestrator"
   | "pi-auditor"
   | "pi-verifier"
+  | "pi-exploiter"
   | "reviewer";
 
 interface MessagingContext {
@@ -89,6 +90,7 @@ async function initMessaging(): Promise<MessagingContext> {
     orchestrator: await ensureActor("orchestrator", "app", "pg-sentinel Orchestrator"),
     "pi-auditor": await ensureActor("pi-auditor", "agent", "Pi Discovery Agent"),
     "pi-verifier": await ensureActor("pi-verifier", "agent", "Pi Verification Agent"),
+    "pi-exploiter": await ensureActor("pi-exploiter", "agent", "Pi Exploit Confirmation Agent"),
     reviewer: await ensureActor("reviewer", "human", "Security Reviewer"),
   };
 
