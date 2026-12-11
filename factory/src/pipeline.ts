@@ -331,7 +331,7 @@ function sandboxShape(run: db.AuditRunRow): SandboxShape {
 }
 
 async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
-  // The sandbox starts after the run row, so this fires before its session expires.
+  // The sandbox starts after the run row, so polling stops before its session expires.
   const timeoutMs = sandboxShape(run).timeoutMs;
   if (Date.now() - run.created_at.getTime() > timeoutMs) {
     await db.finishRun({
