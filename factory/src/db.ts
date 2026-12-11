@@ -817,6 +817,9 @@ export async function nextPendingVerificationSlot(): Promise<
   return undefined;
 }
 
+// A failed exploit slot (launch or run) sits this long before its next attempt.
+const EXPLOIT_RETRY_BACKOFF_MS = 15 * 60_000;
+
 export async function listExploitingFindings(): Promise<FindingRow[]> {
   await ensureSchema();
   const { rows } = await getPool().query<FindingRow>(
@@ -847,8 +850,13 @@ export async function nextPendingExploitSlot(
     `SELECT * FROM findings WHERE status = 'exploiting' ORDER BY updated_at ASC`,
   );
   for (const finding of exploiting) {
-    const { rows: existing } = await pool.query<{ verifier_slot: number; status: string; had_sandbox: boolean }>(
-      `SELECT verifier_slot, status, sandbox_id IS NOT NULL AS had_sandbox FROM audit_runs
+    const { rows: existing } = await pool.query<{
+      verifier_slot: number;
+      status: string;
+      had_sandbox: boolean;
+      created_at: Date;
+    }>(
+      `SELECT verifier_slot, status, sandbox_id IS NOT NULL AS had_sandbox, created_at FROM audit_runs
        WHERE finding_id = $1 AND stage = 'exploitation'`,
       [finding.id],
     );
@@ -859,12 +867,20 @@ export async function nextPendingExploitSlot(
         .map((r) => r.verifier_slot),
     );
     const failedBySlot = new Map<number, number>();
-    for (const r of existing.filter((r) => r.status === "failed" && r.had_sandbox)) {
-      failedBySlot.set(r.verifier_slot, (failedBySlot.get(r.verifier_slot) ?? 0) + 1);
+    const lastFailureBySlot = new Map<number, number>();
+    for (const r of existing.filter((r) => r.status === "failed")) {
+      lastFailureBySlot.set(
+        r.verifier_slot,
+        Math.max(lastFailureBySlot.get(r.verifier_slot) ?? 0, r.created_at.getTime()),
+      );
+      if (r.had_sandbox) failedBySlot.set(r.verifier_slot, (failedBySlot.get(r.verifier_slot) ?? 0) + 1);
     }
     for (const slot of [1, 2, 3, 4] as const) {
       if (taken.has(slot)) continue;
       if ((failedBySlot.get(slot) ?? 0) >= maxAttempts) continue;
+      // A launch that fails deterministically would otherwise be retried every tick.
+      const lastFailure = lastFailureBySlot.get(slot);
+      if (lastFailure !== undefined && Date.now() - lastFailure < EXPLOIT_RETRY_BACKOFF_MS) continue;
       return { finding, slot };
     }
   }
