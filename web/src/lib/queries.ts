@@ -62,7 +62,6 @@ export interface PublicModelRow {
   label: string;
   lab: string;
   open_weights: boolean;
-  position: number;
   runs: number;
   active_runs: number;
   tokens: number;
@@ -127,13 +126,11 @@ const SQL_COMPONENTS = `
   ORDER BY priority ASC, id ASC
 `;
 
-// One row per configured model, in configured order, with its run and finding totals.
 const SQL_MODELS = `
   SELECT e.m->>'id' AS model,
          e.m->>'label' AS label,
          e.m->>'lab' AS lab,
          (e.m->>'open_weights')::boolean AS open_weights,
-         e.ord::int AS position,
          COALESCE(r.runs, 0)::int AS runs,
          COALESCE(r.active_runs, 0)::int AS active_runs,
          COALESCE(r.tokens, 0)::float8 AS tokens,

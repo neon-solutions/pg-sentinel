@@ -14,7 +14,6 @@ export interface ScanPlan {
   readonly activeRuns: number;
 }
 
-// The discovery runs of one scan: one per configured model, retried until it completes or fails `maxAttempts` times.
 export function planScan(models: readonly ModelId[], runs: readonly ScanRun[], maxAttempts: number): ScanPlan {
   const isActive = (r: ScanRun) => r.status === "running" || r.status === "completing";
   const pending: ModelId[] = [];

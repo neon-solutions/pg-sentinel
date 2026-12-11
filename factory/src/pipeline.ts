@@ -131,7 +131,7 @@ function runModel(run: db.AuditRunRow): ModelId {
 }
 
 function usageCostUsd(run: db.AuditRunRow, usage: PiUsage): number {
-  return runCostUsd(runModel(run), usage.calls);
+  return usage.calls.length === 0 ? 0 : runCostUsd(runModel(run), usage.calls);
 }
 
 function verifierModel(slot: number): ModelId {
@@ -219,7 +219,7 @@ async function processFinishedDiscovery(
     summary: sanitizedSummary,
   });
 
-  await db.addComponentSpend(run.component_id, costUsd);
+  await db.addComponentSpend(run.component_id, costUsd, { completedRun: true });
 
   await postFactoryMessage({
     channel: "scan-runs",
@@ -230,7 +230,6 @@ async function processFinishedDiscovery(
   await settleScan(run.component_id);
 }
 
-// Finishes the component's scan once every configured model has completed or used up its attempts.
 async function settleScan(componentId: string): Promise<void> {
   const component = await db.getComponent(componentId);
   if (component?.status !== "scanning") return;
@@ -281,7 +280,7 @@ async function processFinishedVerification(
     summary: `Verification slot ${run.verifier_slot}/4 (${label}) voted ${parsed.verdict} (confidence ${parsed.confidence.toFixed(2)}).`,
   });
 
-  await db.addComponentSpend(run.component_id, costUsd);
+  await db.addComponentSpend(run.component_id, costUsd, { completedRun: true });
   // A failed sibling slot can already have sent this candidate to triage.
   const finding = await db.getFindingById(run.finding_id);
   if (finding?.status !== "verifying") {
@@ -424,7 +423,7 @@ async function failRun(run: db.AuditRunRow, error: string, usage: PiUsage): Prom
     summary: `${label} ${run.stage} run on ${run.component_id} failed.`,
     error: error.slice(0, 2000),
   });
-  await db.addComponentSpend(run.component_id, costUsd);
+  await db.addComponentSpend(run.component_id, costUsd, { completedRun: false });
 
   if (run.stage === "discovery") {
     await postFactoryMessage({
@@ -509,7 +508,10 @@ export async function triggerComponentScan(componentId: string): Promise<{ runs:
   if (!component) throw new Error(`${componentId} is already scanning`);
 
   const runs: db.AuditRunRow[] = [];
-  for (const model of env.AI_MODELS.slice(0, env.MAX_CONCURRENT_RUNS - running.length)) {
+  for (let i = running.length; i < env.MAX_CONCURRENT_RUNS; i++) {
+    // A tick can launch some of this scan's models between these launches.
+    const [model] = planScan(env.AI_MODELS, await db.listScanRuns(componentId), MAX_RUN_ATTEMPTS).pending;
+    if (!model) break;
     runs.push(await launchDiscovery(component, model));
   }
   return { runs };

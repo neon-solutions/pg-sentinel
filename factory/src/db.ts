@@ -454,12 +454,17 @@ export async function refreshComponentStatus(componentId: string): Promise<void>
   );
 }
 
-export async function addComponentSpend(componentId: string, costUsd: number): Promise<void> {
+export async function addComponentSpend(
+  componentId: string,
+  costUsd: number,
+  opts: { completedRun: boolean },
+): Promise<void> {
   await ensureSchema();
   await getPool().query(
-    `UPDATE pg_components SET spend_usd = spend_usd + $2, runs_count = runs_count + 1, updated_at = now()
+    `UPDATE pg_components
+     SET spend_usd = spend_usd + $2, runs_count = runs_count + CASE WHEN $3 THEN 1 ELSE 0 END, updated_at = now()
      WHERE id = $1`,
-    [componentId, costUsd],
+    [componentId, costUsd, opts.completedRun],
   );
 }
 

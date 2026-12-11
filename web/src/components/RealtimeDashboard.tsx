@@ -525,7 +525,7 @@ function LiveDashboardInner({
     <DashboardView
       settings={(settingsQuery.data ?? initial.settings)[0]}
       components={componentsQuery.data ?? initial.components}
-      models={[...(modelsQuery.data ?? initial.models)].sort((a, b) => a.position - b.position)}
+      models={modelsQuery.data ?? initial.models}
       runs={runsQuery.data ?? initial.runs}
       ledger={ledgerQuery.data ?? initial.ledger}
       tokens={tokensQuery.data ?? initial.tokens}
