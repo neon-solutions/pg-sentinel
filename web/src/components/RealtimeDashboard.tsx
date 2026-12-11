@@ -208,7 +208,7 @@ function Stats({
       />
       <Stat
         label="Subsystems scanned"
-        value={`${scanned} / ${components.length || 18}`}
+        value={`${scanned} / ${components.length}`}
         detail={`${inProgress} in progress`}
       />
       <Stat
