@@ -495,7 +495,13 @@ async function evaluateCurrentLaunchGate(
 // The tick launches the scan's runs, so manual triggers and the cron share one scheduler.
 export async function triggerComponentScan(
   componentId: string,
-): Promise<{ componentId: string; commitSha: string; models: readonly ModelId[]; started: string[] }> {
+): Promise<{
+  componentId: string;
+  commitSha: string;
+  models: readonly ModelId[];
+  started: string[];
+  gateReason?: string;
+}> {
   const [settings, running] = await Promise.all([db.getSettings(), db.activeRuns()]);
   const gate = await evaluateCurrentLaunchGate(settings, running.length);
   if (!gate.allowed) throw new Error(`Launch blocked: ${gate.reason}`);
@@ -506,8 +512,8 @@ export async function triggerComponentScan(
     settings.last_commit_sha ??
     settings.target_branch;
   if (!(await db.startComponentScan(componentId, commitSha))) throw new Error(`${componentId} is already scanning`);
-  const { started } = await tick();
-  return { componentId, commitSha, models: getEnv().AI_MODELS, started };
+  const { started, gateReason } = await tick();
+  return { componentId, commitSha, models: getEnv().AI_MODELS, started, gateReason };
 }
 
 async function launchDiscovery(component: db.ComponentRow, model: ModelId): Promise<db.AuditRunRow> {
