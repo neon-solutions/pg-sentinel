@@ -8,6 +8,7 @@ import type {
   PublicComponentRow,
   PublicFeedRow,
   PublicLedgerRow,
+  PublicModelRow,
   PublicRunRow,
   PublicSettingsRow,
   PublicTokenBucketRow,
@@ -100,7 +101,7 @@ function MetaLine({
 }) {
   const parts = [
     `${settings.target_repo}@${settings.last_commit_sha?.slice(0, 7) ?? settings.target_branch}`,
-    latestRun && `${latestRun.model}, ${latestRun.thinking_level} thinking`,
+    latestRun && `${latestRun.thinking_level} thinking`,
     settings.paused && "paused",
   ].filter(Boolean);
 
@@ -111,22 +112,33 @@ function MetaLine({
   );
 }
 
+function joinLabels(labels: readonly string[]): string {
+  if (labels.length <= 2) return labels.join(" and ");
+  return `${labels.slice(0, -1).join(", ")}, and ${labels.at(-1)}`;
+}
+
 function Hero({
   settings,
   latestRun,
+  models,
 }: {
   settings: PublicSettingsRow | undefined;
   latestRun: PublicRunRow | undefined;
+  models: readonly PublicModelRow[];
 }) {
+  const verifiersPerModel = models.length >= 4;
   return (
     <section className="space-y-5 pt-14 pb-10 sm:pt-20">
       <h1 className="max-w-3xl text-3xl font-semibold tracking-tight text-balance sm:text-4xl">
         Continuous security auditing for PostgreSQL
       </h1>
       <p className="max-w-2xl text-base leading-relaxed text-ink-2">
-        pg-sentinel audits the PostgreSQL master branch one subsystem at a time with an AI
-        coding agent. A high or critical finding reaches human review only after at least three of four
-        independent verifiers confirm it and none reject it.
+        pg-sentinel audits the PostgreSQL master branch one subsystem at a time
+        {models.length > 1
+          ? `, with ${joinLabels(models.map((m) => m.label))} scanning each subsystem in parallel.`
+          : " with an AI coding agent."}{" "}
+        A high or critical finding reaches human review only after at least three of four independent
+        verifiers{verifiersPerModel ? ", each on a different model," : ""} confirm it and none reject it.
       </p>
       <p className="max-w-2xl text-sm leading-relaxed text-ink-3">
         Findings stay private until a maintainer reviews them and reports them to the PostgreSQL
@@ -233,6 +245,52 @@ function SectionHeading({ title, meta }: { title: string; meta?: string }) {
 const TH = "py-2.5 text-left text-xs font-normal text-ink-3";
 const TD = "py-3 align-middle";
 
+function ModelsTable({ models }: { models: readonly PublicModelRow[] }) {
+  if (models.length === 0) return null;
+  return (
+    <section>
+      <SectionHeading title="Models" meta="Every subsystem is scanned by each model" />
+      <table className="w-full text-sm">
+        <thead className="border-b border-line">
+          <tr>
+            <th className={TH}>Model</th>
+            <th className={`${TH} w-20 text-right`}>Runs</th>
+            <th className={`${TH} hidden w-24 text-right sm:table-cell`}>Tokens</th>
+            <th className={`${TH} hidden w-24 text-right sm:table-cell`}>Spend</th>
+            <th className={`${TH} w-24 text-right`}>Candidates</th>
+            <th className={`${TH} w-24 text-right`}>Confirmed</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-line">
+          {models.map((m) => (
+            <tr key={m.model}>
+              <td className={`${TD} whitespace-nowrap pr-4`}>
+                {m.label}
+                <span className="ml-2 hidden text-ink-3 sm:inline">
+                  {m.lab}
+                  {m.open_weights && ", open weights"}
+                </span>
+              </td>
+              <td className={`${TD} text-right text-ink-2 tabular-nums`}>
+                {m.runs}
+                {m.active_runs > 0 && <span className="text-ink-3"> ({m.active_runs} live)</span>}
+              </td>
+              <td className={`${TD} hidden text-right text-ink-2 tabular-nums sm:table-cell`}>
+                {formatCompact(Number(m.tokens || 0))}
+              </td>
+              <td className={`${TD} hidden text-right text-ink-2 tabular-nums sm:table-cell`}>
+                {formatUsd(Number(m.cost_usd || 0))}
+              </td>
+              <td className={`${TD} text-right text-ink-2 tabular-nums`}>{m.candidates}</td>
+              <td className={`${TD} text-right tabular-nums`}>{m.confirmed}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
+  );
+}
+
 function ComponentsTable({ components }: { components: readonly PublicComponentRow[] }) {
   return (
     <section>
@@ -276,9 +334,11 @@ function ComponentsTable({ components }: { components: readonly PublicComponentR
 function RunsTable({
   runs,
   componentNames,
+  modelLabels,
 }: {
   runs: readonly PublicRunRow[];
   componentNames: ReadonlyMap<string, string>;
+  modelLabels: ReadonlyMap<string, string>;
 }) {
   const visible = runs.slice(0, 15);
   return (
@@ -291,7 +351,8 @@ function RunsTable({
           <thead className="border-b border-line">
             <tr>
               <th className={TH}>Subsystem</th>
-              <th className={`${TH} hidden sm:table-cell`}>Stage</th>
+              <th className={TH}>Model</th>
+              <th className={`${TH} hidden xl:table-cell`}>Stage</th>
               <th className={`${TH} w-24 sm:w-28`}>Status</th>
               <th className={`${TH} hidden w-20 text-right sm:table-cell`}>Tokens</th>
               <th className={`${TH} w-20 text-right`}>Started</th>
@@ -301,7 +362,8 @@ function RunsTable({
             {visible.map((run) => (
               <tr key={run.id}>
                 <td className={`${TD} pr-4`}>{componentNames.get(run.component_id) ?? run.component_id}</td>
-                <td className={`${TD} hidden pr-4 text-ink-2 sm:table-cell`}>
+                <td className={`${TD} whitespace-nowrap pr-4 text-ink-2`}>{modelLabels.get(run.model) ?? run.model}</td>
+                <td className={`${TD} hidden pr-4 text-ink-2 xl:table-cell`}>
                   {run.stage === "discovery" ? "Discovery" : `Verification ${run.verifier_slot}/4`}
                 </td>
                 <td className={TD}>
@@ -322,12 +384,12 @@ function RunsTable({
   );
 }
 
-// The commit and model are already in the hero meta line; sandbox names mean nothing to visitors.
+// The commit is already in the hero meta line; sandbox names mean nothing to visitors.
 function cleanFeedBody(body: string): string {
   return body
     .replace(/^\[[^\]]+\]\s*/, "")
     .replace(/\s*(?:\(|in sandbox )pgs-[\w-]+\)?/g, "")
-    .replace(/\s*@ [0-9a-f]{7,40} using \S+ \(\w+\)/g, "");
+    .replace(/\s*@ [0-9a-f]{7,40}(?: using \S+ \(\w+\))?/g, "");
 }
 
 function Activity({ feed }: { feed: readonly PublicFeedRow[] }) {
@@ -372,6 +434,7 @@ function Footer() {
 function DashboardView({
   settings,
   components,
+  models,
   runs,
   ledger,
   tokens,
@@ -380,6 +443,7 @@ function DashboardView({
 }: {
   settings: PublicSettingsRow | undefined;
   components: readonly PublicComponentRow[];
+  models: readonly PublicModelRow[];
   runs: readonly PublicRunRow[];
   ledger: readonly PublicLedgerRow[];
   tokens: readonly PublicTokenBucketRow[];
@@ -387,18 +451,20 @@ function DashboardView({
   live: boolean;
 }) {
   const componentNames = useMemo(() => new Map(components.map((c) => [c.id, c.name])), [components]);
+  const modelLabels = useMemo(() => new Map(models.map((m) => [m.model, m.label])), [models]);
 
   return (
     <div className="min-h-screen">
       <Header live={live} />
       <main className="mx-auto max-w-6xl px-5 sm:px-8">
-        <Hero settings={settings} latestRun={runs[0]} />
+        <Hero settings={settings} latestRun={runs[0]} models={models} />
         <Stats settings={settings} components={components} runs={runs} ledger={ledger} tokens={tokens} />
         <div className="mt-14 space-y-14">
+          <ModelsTable models={models} />
           <ComponentsTable components={components} />
           <div className="grid gap-14 lg:grid-cols-12 lg:gap-10">
             <div className="lg:col-span-7">
-              <RunsTable runs={runs} componentNames={componentNames} />
+              <RunsTable runs={runs} componentNames={componentNames} modelLabels={modelLabels} />
             </div>
             <div className="lg:col-span-5">
               <Activity feed={feed} />
@@ -439,6 +505,9 @@ function LiveDashboardInner({
   const componentsQuery = useLiveQuery(sealed.components, {
     refreshQuery: refreshKey("components"),
   });
+  const modelsQuery = useLiveQuery(sealed.models, {
+    refreshQuery: refreshKey("models"),
+  });
   const runsQuery = useLiveQuery(sealed.runs, {
     refreshQuery: refreshKey("runs"),
   });
@@ -456,6 +525,7 @@ function LiveDashboardInner({
     <DashboardView
       settings={(settingsQuery.data ?? initial.settings)[0]}
       components={componentsQuery.data ?? initial.components}
+      models={[...(modelsQuery.data ?? initial.models)].sort((a, b) => a.position - b.position)}
       runs={runsQuery.data ?? initial.runs}
       ledger={ledgerQuery.data ?? initial.ledger}
       tokens={tokensQuery.data ?? initial.tokens}
@@ -476,6 +546,7 @@ export function RealtimeDashboard({ realtimeUrl, sealed, initial }: Props) {
       <DashboardView
         settings={initial.settings[0]}
         components={initial.components}
+        models={initial.models}
         runs={initial.runs}
         ledger={initial.ledger}
         tokens={initial.tokens}

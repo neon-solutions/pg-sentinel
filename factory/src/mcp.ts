@@ -63,7 +63,8 @@ function buildServer(): McpServer {
   mcp.registerTool(
     "trigger_component",
     {
-      description: "Manually start a Stage 1 discovery scan on a specific Postgres component.",
+      description:
+        "Manually start a Stage 1 discovery scan on a specific Postgres component: one run per configured model. Returns the runs that fit in free slots; the next ticks launch the rest.",
       inputSchema: z.object({ componentId: z.string().min(1) }),
     },
     async ({ componentId }) => json(await triggerComponentScan(componentId)),

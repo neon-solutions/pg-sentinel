@@ -4,27 +4,6 @@
 export const VERIFIED_MODEL_TPM_LIMIT = 600_000;
 export const VERIFIED_ORG_TPM_LIMIT = 1_200_000;
 
-// Gemini 4 Neon / Argon family rates ($ per 1M tokens)
-export const MODEL_PRICING_PER_M_TOKENS = {
-  inputUsd: 4.0,
-  outputUsd: 20.0,
-  cachedInputUsd: 0.2,
-} as const;
-
-export function estimateUsdCost(
-  inputTokens: number,
-  outputTokens: number,
-  cachedInputTokens = 0,
-): number {
-  const billableInput = Math.max(0, inputTokens - cachedInputTokens);
-  const cost =
-    (billableInput * MODEL_PRICING_PER_M_TOKENS.inputUsd +
-      cachedInputTokens * MODEL_PRICING_PER_M_TOKENS.cachedInputUsd +
-      outputTokens * MODEL_PRICING_PER_M_TOKENS.outputUsd) /
-    1_000_000;
-  return Math.round(cost * 10_000) / 10_000;
-}
-
 // Vercel Sandbox list rates for iad1 (vercel.com/docs/vercel-sandbox/pricing, checked 2026-12-10).
 // Each vCPU comes with 2 GB of provisioned memory.
 export const VERCEL_SANDBOX_PRICING = {
@@ -126,7 +105,6 @@ export type VerificationVerdictValue = "confirmed" | "rejected" | "uncertain";
 
 export interface VerificationVote {
   readonly slot: number;
-  readonly engine: "deepsec" | "pi";
   readonly verdict: VerificationVerdictValue;
   readonly severity: Severity;
   readonly confidence: number;

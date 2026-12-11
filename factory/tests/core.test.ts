@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyDiscoverySeverity,
-  estimateUsdCost,
   evaluateLaunchGate,
   evaluateQuorum,
   sandboxCostCeilingUsd,
@@ -44,12 +43,6 @@ describe("budget & TPM gating", () => {
     expect(sandboxCostCeilingUsd({ vcpus: 4, durationMs: 45 * 60_000 })).toBe(0.5263);
   });
 
-  it("estimates USD spend accurately with cached input discount", () => {
-    // 1M input (500k cached, 500k uncached) + 100k output
-    // uncached = 0.5 * $4 = $2.00; cached = 0.5 * $0.20 = $0.10; output = 0.1 * $20 = $2.00 => $4.10
-    expect(estimateUsdCost(1_000_000, 100_000, 500_000)).toBeCloseTo(4.1, 6);
-  });
-
   it("routes critical/high to verification, medium to quiet log, and discards low/info", () => {
     expect(classifyDiscoverySeverity("critical")).toBe("verify");
     expect(classifyDiscoverySeverity("high")).toBe("verify");
@@ -60,27 +53,27 @@ describe("budget & TPM gating", () => {
 
   it("requires >= 3/4 confirmed, 0 hard rejections, reachable, and non-superuser for confirmed_report", () => {
     const strongQuorum = evaluateQuorum([
-      { slot: 1, engine: "deepsec", verdict: "confirmed", severity: "high", confidence: 0.9, superuserOnly: false, reachable: true },
-      { slot: 2, engine: "deepsec", verdict: "confirmed", severity: "critical", confidence: 0.85, superuserOnly: false, reachable: true },
-      { slot: 3, engine: "pi", verdict: "confirmed", severity: "high", confidence: 0.88, superuserOnly: false, reachable: true },
-      { slot: 4, engine: "pi", verdict: "uncertain", severity: "medium", confidence: 0.5, superuserOnly: false, reachable: true },
+      { slot: 1, verdict: "confirmed", severity: "high", confidence: 0.9, superuserOnly: false, reachable: true },
+      { slot: 2, verdict: "confirmed", severity: "critical", confidence: 0.85, superuserOnly: false, reachable: true },
+      { slot: 3, verdict: "confirmed", severity: "high", confidence: 0.88, superuserOnly: false, reachable: true },
+      { slot: 4, verdict: "uncertain", severity: "medium", confidence: 0.5, superuserOnly: false, reachable: true },
     ]);
     expect(strongQuorum.status).toBe("confirmed_report");
     expect(strongQuorum.finalSeverity).toBe("high");
 
     const singleRejectBlocks = evaluateQuorum([
-      { slot: 1, engine: "deepsec", verdict: "confirmed", severity: "high", confidence: 0.9, superuserOnly: false, reachable: true },
-      { slot: 2, engine: "deepsec", verdict: "confirmed", severity: "high", confidence: 0.85, superuserOnly: false, reachable: true },
-      { slot: 3, engine: "pi", verdict: "confirmed", severity: "high", confidence: 0.88, superuserOnly: false, reachable: true },
-      { slot: 4, engine: "pi", verdict: "rejected", severity: "low", confidence: 0.92, superuserOnly: false, reachable: false },
+      { slot: 1, verdict: "confirmed", severity: "high", confidence: 0.9, superuserOnly: false, reachable: true },
+      { slot: 2, verdict: "confirmed", severity: "high", confidence: 0.85, superuserOnly: false, reachable: true },
+      { slot: 3, verdict: "confirmed", severity: "high", confidence: 0.88, superuserOnly: false, reachable: true },
+      { slot: 4, verdict: "rejected", severity: "low", confidence: 0.92, superuserOnly: false, reachable: false },
     ]);
     expect(singleRejectBlocks.status).toBe("needs_triage");
 
     const superuserDowngraded = evaluateQuorum([
-      { slot: 1, engine: "deepsec", verdict: "confirmed", severity: "high", confidence: 0.9, superuserOnly: true, reachable: true },
-      { slot: 2, engine: "deepsec", verdict: "confirmed", severity: "high", confidence: 0.85, superuserOnly: true, reachable: true },
-      { slot: 3, engine: "pi", verdict: "confirmed", severity: "high", confidence: 0.88, superuserOnly: false, reachable: true },
-      { slot: 4, engine: "pi", verdict: "confirmed", severity: "high", confidence: 0.8, superuserOnly: false, reachable: true },
+      { slot: 1, verdict: "confirmed", severity: "high", confidence: 0.9, superuserOnly: true, reachable: true },
+      { slot: 2, verdict: "confirmed", severity: "high", confidence: 0.85, superuserOnly: true, reachable: true },
+      { slot: 3, verdict: "confirmed", severity: "high", confidence: 0.88, superuserOnly: false, reachable: true },
+      { slot: 4, verdict: "confirmed", severity: "high", confidence: 0.8, superuserOnly: false, reachable: true },
     ]);
     expect(superuserDowngraded.status).toBe("rejected");
   });

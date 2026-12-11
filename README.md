@@ -2,16 +2,16 @@
 
 An open-source, autonomous security audit factory for `postgres/postgres` (`master`).
 
-`pg-sentinel` partitions the PostgreSQL source tree into 18 trust-boundary and data-flow subsystems, runs continuous defensive source-code audits with the [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) agent on Neon AI Gateway (`gemini-4-neon`, high thinking), coordinates runs through an embedded [`message-layer`](https://www.npmjs.com/package/message-layer) audit bus, and streams sanitized telemetry live to a public Next.js dashboard via Neon Realtime.
+`pg-sentinel` partitions the PostgreSQL source tree into 18 trust-boundary and data-flow subsystems, runs continuous defensive source-code audits with the [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) agent on four Neon AI Gateway models in parallel (Kimi K3.1 Pro, Gemini 4 Neon, Claude Opus 5.5, and GPT-6 Astra, high thinking), coordinates runs through an embedded [`message-layer`](https://www.npmjs.com/package/message-layer) audit bus, and streams sanitized telemetry live to a public Next.js dashboard via Neon Realtime.
 
 ## Anti-noise 2-stage pipeline
 
 1. **First-principles PostgreSQL partitioning (`factory/src/components.ts`)**  
    Divides `postgres/postgres` `master` into 18 subsystems ranked by attacker exposure (wire protocol & authentication, SQL parser & planner, row-level security & ACL enforcement, PL executors, TLS/crypto, logical replication, TOAST & varlena, WAL recovery, catalog & extension loading, contrib modules, and more).
 2. **Stage 1: Discovery (`pi` + Neon AI Gateway)**  
-   Each component runs inside an ephemeral Vercel Sandbox with strict host egress allowlisting, checked out at the exact target commit. A run counts only when the agent finishes its turn and returns JSON in the expected shape; anything else is a failed run that keeps its token spend, and a component gets three attempts per commit. When the gateway returns `REQUEST_LIMIT_EXCEEDED`, the sandbox waits for the TPM window to reset and resumes the same pi session. Findings below `medium` are discarded. `medium` findings are logged quietly without triggering escalation. Only `high` and `critical` findings advance to Stage 2.
+   A scan of a component launches one discovery run per model in `AI_MODELS` (default `kimi-k3-1-pro,gemini-4-neon,claude-opus-5-5,gpt-6-astra`), each inside its own ephemeral Vercel Sandbox with strict host egress allowlisting, checked out at the scan's commit. A run counts only when the agent finishes its turn and returns JSON in the expected shape; anything else is a failed run that keeps its token spend, and each model gets three attempts per scan. The scan finishes once every model has completed or used up its attempts. Runs, spend, and findings are attributed to the model that produced them. When the gateway returns `REQUEST_LIMIT_EXCEEDED`, the sandbox waits for the TPM window to reset and resumes the same pi session. Findings below `medium` are discarded. `medium` findings are logged quietly without triggering escalation. Only `high` and `critical` findings advance to Stage 2.
 3. **Stage 2: 4-Agent Verification Quorum**  
-   Every `high` or `critical` candidate is independently audited across 4 isolated sandboxes by skeptical `pi` verifiers, each with its own review angle. A slot that fails three times sends the candidate to human triage. A finding becomes a private review report only when at least 3 of 4 agents confirm it, zero agents reject it, average confidence is at least 0.75, and the path is reachable without superuser privileges.
+   Every `high` or `critical` candidate is independently audited across 4 isolated sandboxes by skeptical `pi` verifiers, each with its own review angle. Slot N runs on the Nth model in `AI_MODELS`, so with four models each verifier is a different model. A slot that fails three times sends the candidate to human triage. A finding becomes a private review report only when at least 3 of 4 agents confirm it, zero agents reject it, average confidence is at least 0.75, and the path is reachable without superuser privileges.
 
 ## Architecture
 
@@ -20,9 +20,9 @@ An open-source, autonomous security audit factory for `postgres/postgres` (`mast
 | Orchestrator & Cron | Neon Function (`factory/src/index.ts`) + `* * * * *` Neon Trigger (`neon.ts`) |
 | Persistence | Lakebase Postgres (`factory/src/db.ts`) with strict separation between public counters and private findings/reports |
 | Agent Communication | Embedded `message-layer` on Postgres (`/ml/v1/*`) with public operational channels (`#factory-control`, `#scan-runs`, `#verification`) and private `#escalations` |
-| LLM Inference | Neon AI Gateway (`gemini-4-neon`, high thinking) with rolling 60-second input TPM gating (`480k` ceiling inside the `600k` verified model cap) and daily/total USD caps |
+| LLM Inference | Neon AI Gateway (`factory/src/models.ts`: Kimi K3.1 Pro, Gemini 4 Neon, Claude Opus 5.5, GPT-6 Astra, high thinking) priced per model from the gateway catalog, with rolling 60-second input TPM gating across all models and daily/total USD caps |
 | Execution Sandboxes | Vercel Enterprise Sandboxes (`@vercel/sandbox`) brokered via `POST /api/internal/sandbox` using `VERCEL_OIDC_TOKEN`. Each launch reserves its worst-case cost (all vCPUs busy for the full timeout, plus 0.1 GB transfer), lowered to the run's wall time once its sandbox is confirmed stopped. New runs stop once 31-day reservations reach 90% of `VERCEL_MONTHLY_BUDGET_USD` (default `10000`) |
-| Live Dashboard | Next.js 16 + Tailwind CSS + Neon Realtime (`web/`) showing run counts, AI Gateway spend, TPM headroom, component matrix, and aggregate counts only |
+| Live Dashboard | Next.js 16 + Tailwind CSS + Neon Realtime (`web/`) showing run counts, AI Gateway spend, TPM headroom, per-model runs, spend, and finding counts, the component matrix, and aggregate counts only |
 
 ## Responsible disclosure
 
@@ -39,7 +39,7 @@ get_budget_status   Inspect AI Gateway spend, rolling 60s TPM, Vercel sandbox re
 list_components     List all 18 PostgreSQL trust-boundary components and status
 list_runs           List recent discovery and 4-agent verification runs
 get_run             Inspect one run including live sandbox log tail
-trigger_component   Start a Stage 1 discovery scan on a specific component ID
+trigger_component   Start a Stage 1 discovery scan on a specific component ID, one run per model
 list_reports        [PRIVATE] List quorum-confirmed high/critical reports
 get_report          [PRIVATE] Read the full markdown report for human review
 pause_factory       Pause scheduling of new runs
