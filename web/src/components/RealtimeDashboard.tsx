@@ -51,7 +51,7 @@ const STATUS_STYLES: Record<string, { label: string; dot: string; text: string }
   completed: { label: "Done", dot: "bg-ink-3", text: "text-ink-2" },
   failed: { label: "Failed", dot: "bg-red-400", text: "text-red-300" },
   cancelled: { label: "Cancelled", dot: "bg-ink-3", text: "text-ink-3" },
-  queued: { label: "Queued", dot: "bg-line", text: "text-ink-3" },
+  queued: { label: "Queued", dot: "border border-ink-3", text: "text-ink-3" },
   paused: { label: "Paused", dot: "bg-ink-3", text: "text-ink-3" },
 };
 
