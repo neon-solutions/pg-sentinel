@@ -1,5 +1,6 @@
 import type { PostgresComponent } from "./components.ts";
 import { buildComponentInfoMarkdown } from "./components.ts";
+import type { SandboxShape } from "./budget.ts";
 import { getEnv } from "./env.ts";
 import {
   buildDiscoveryPromptAppend,
@@ -23,6 +24,9 @@ export interface SandboxPollResult {
   readonly resultJson?: string;
   readonly logTail: string;
 }
+
+export const DISCOVERY_SANDBOX: SandboxShape = { vcpus: 4, timeoutMs: 45 * 60_000 };
+export const VERIFICATION_SANDBOX: SandboxShape = { vcpus: 4, timeoutMs: 25 * 60_000 };
 
 interface BrokerPayload {
   action: "start" | "poll" | "stop" | "log";
@@ -281,8 +285,7 @@ fs.writeFileSync("/tmp/out/result.json", JSON.stringify(out, null, 2));
         "objects.githubusercontent.com",
         "registry.npmjs.org",
       ],
-      timeoutMs: 45 * 60_000,
-      vcpus: 4,
+      ...DISCOVERY_SANDBOX,
     },
   });
 
@@ -382,8 +385,7 @@ fs.writeFileSync("/tmp/out/result.json", JSON.stringify(out, null, 2));
         "objects.githubusercontent.com",
         "registry.npmjs.org",
       ],
-      timeoutMs: 25 * 60_000,
-      vcpus: 4,
+      ...VERIFICATION_SANDBOX,
     },
   });
 
@@ -409,11 +411,12 @@ export async function readSandboxLog(sandboxId: string): Promise<string> {
   return maskSecrets(res.logTail ?? "");
 }
 
-export async function stopSandbox(sandboxId: string): Promise<void> {
-  await callSandboxBroker<{ stopped: boolean }>({
-    action: "stop",
-    sandboxId,
-  }).catch((error) => {
+export async function stopSandbox(sandboxId: string): Promise<boolean> {
+  try {
+    const res = await callSandboxBroker<{ stopped: boolean }>({ action: "stop", sandboxId });
+    return res.stopped === true;
+  } catch (error) {
     console.error(`[sandbox] failed to stop ${sandboxId}:`, error);
-  });
+    return false;
+  }
 }

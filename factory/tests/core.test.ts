@@ -4,29 +4,44 @@ import {
   estimateUsdCost,
   evaluateLaunchGate,
   evaluateQuorum,
+  sandboxCostCeilingUsd,
 } from "../src/budget.ts";
 import { PG_COMPONENTS, buildComponentInfoMarkdown, getComponentById } from "../src/components.ts";
 
 describe("budget & TPM gating", () => {
-  it("blocks launches when paused, over TPM ceiling, over daily/total budget, or at concurrency limit", () => {
-    const base = {
-      paused: false,
-      runningCount: 1,
-      maxConcurrentRuns: 4,
-      rollingInputTpm: 120_000,
-      tpmInputCeiling: 480_000,
-      dailySpendUsd: 50,
-      dailyBudgetUsd: 1_500,
-      totalSpendUsd: 500,
-      totalBudgetUsd: 48_000,
-    };
+  const base = {
+    paused: false,
+    runningCount: 1,
+    maxConcurrentRuns: 4,
+    rollingInputTpm: 120_000,
+    tpmInputCeiling: 480_000,
+    dailySpendUsd: 50,
+    dailyBudgetUsd: 1_500,
+    totalSpendUsd: 500,
+    totalBudgetUsd: 48_000,
+    vercelReserved31dUsd: 100,
+    vercelMonthlyBudgetUsd: 10_000,
+  };
 
+  it("blocks launches when paused, over TPM ceiling, over daily/total budget, or at concurrency limit", () => {
     expect(evaluateLaunchGate(base)).toEqual({ allowed: true });
     expect(evaluateLaunchGate({ ...base, paused: true }).allowed).toBe(false);
     expect(evaluateLaunchGate({ ...base, runningCount: 4 }).allowed).toBe(false);
     expect(evaluateLaunchGate({ ...base, rollingInputTpm: 480_000 }).allowed).toBe(false);
     expect(evaluateLaunchGate({ ...base, dailySpendUsd: 1_500 }).allowed).toBe(false);
     expect(evaluateLaunchGate({ ...base, totalSpendUsd: 48_000 }).allowed).toBe(false);
+  });
+
+  it("stops new launches once 31-day Vercel sandbox reservations reach 90% of the monthly budget", () => {
+    expect(evaluateLaunchGate({ ...base, vercelReserved31dUsd: 8_999.99 })).toEqual({ allowed: true });
+    const blocked = evaluateLaunchGate({ ...base, vercelReserved31dUsd: 9_000 });
+    expect(blocked.allowed).toBe(false);
+    expect(!blocked.allowed && blocked.reason).toMatch(/^vercel_budget_reached/);
+  });
+
+  it("prices a sandbox at full CPU for its whole timeout plus a transfer allowance", () => {
+    // 4 vCPU x 0.75 h x ($0.128 CPU + 2 GB x $0.0212) = $0.5112, + $0.015 transfer + $0.0000006 creation
+    expect(sandboxCostCeilingUsd({ vcpus: 4, durationMs: 45 * 60_000 })).toBe(0.5263);
   });
 
   it("estimates USD spend accurately with cached input discount", () => {

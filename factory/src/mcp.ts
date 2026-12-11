@@ -16,7 +16,7 @@ function buildServer(): McpServer {
     "get_budget_status",
     {
       description:
-        "Inspect AI Gateway spend, rolling 60s TPM rate, factory settings, and aggregate run/finding counts.",
+        "Inspect AI Gateway spend, rolling 60s TPM rate, 31-day Vercel sandbox cost reservations against VERCEL_MONTHLY_BUDGET_USD, factory settings, and aggregate run/finding counts.",
       inputSchema: z.object({}),
     },
     async () => json(await db.getPublicSummary()),

@@ -21,6 +21,7 @@ const envSchema = z.object({
   TPM_INPUT_CEILING: z.coerce.number().int().min(50_000).max(1_200_000).default(450_000),
   DAILY_BUDGET_USD: z.coerce.number().positive().default(500),
   TOTAL_BUDGET_USD: z.coerce.number().positive().default(50_000),
+  VERCEL_MONTHLY_BUDGET_USD: z.coerce.number().positive().default(10_000),
 });
 
 export type FactoryEnv = z.infer<typeof envSchema>;

@@ -25,6 +25,37 @@ export function estimateUsdCost(
   return Math.round(cost * 10_000) / 10_000;
 }
 
+// Vercel Sandbox list rates for iad1 (vercel.com/docs/vercel-sandbox/pricing, checked 2026-12-10).
+// Each vCPU comes with 2 GB of provisioned memory.
+export const VERCEL_SANDBOX_PRICING = {
+  activeCpuPerVcpuHourUsd: 0.128,
+  memoryPerGbHourUsd: 0.0212,
+  memoryGbPerVcpu: 2,
+  creationUsd: 0.6 / 1_000_000,
+  dataTransferPerGbUsd: 0.15,
+} as const;
+
+const DATA_TRANSFER_ALLOWANCE_GB = 0.1;
+
+export const VERCEL_BUDGET_STOP_RATIO = 0.9;
+
+export interface SandboxShape {
+  readonly vcpus: number;
+  readonly timeoutMs: number;
+}
+
+// Worst case for one sandbox: 100% CPU on every vCPU for the whole duration.
+export function sandboxCostCeilingUsd(input: { vcpus: number; durationMs: number }): number {
+  const p = VERCEL_SANDBOX_PRICING;
+  const hours = input.durationMs / 3_600_000;
+  const perVcpuHour = p.activeCpuPerVcpuHourUsd + p.memoryGbPerVcpu * p.memoryPerGbHourUsd;
+  const cost =
+    hours * input.vcpus * perVcpuHour +
+    p.creationUsd +
+    DATA_TRANSFER_ALLOWANCE_GB * p.dataTransferPerGbUsd;
+  return Math.ceil(cost * 10_000) / 10_000;
+}
+
 export interface LaunchGateInput {
   readonly paused: boolean;
   readonly runningCount: number;
@@ -35,6 +66,8 @@ export interface LaunchGateInput {
   readonly dailyBudgetUsd: number;
   readonly totalSpendUsd: number;
   readonly totalBudgetUsd: number;
+  readonly vercelReserved31dUsd: number;
+  readonly vercelMonthlyBudgetUsd: number;
 }
 
 export type LaunchGateDecision =
@@ -49,6 +82,13 @@ export function evaluateLaunchGate(input: LaunchGateInput): LaunchGateDecision {
     return {
       allowed: false,
       reason: `total_budget_reached ($${input.totalSpendUsd.toFixed(2)} >= $${input.totalBudgetUsd.toFixed(2)})`,
+    };
+  }
+  const vercelStopUsd = input.vercelMonthlyBudgetUsd * VERCEL_BUDGET_STOP_RATIO;
+  if (input.vercelReserved31dUsd >= vercelStopUsd) {
+    return {
+      allowed: false,
+      reason: `vercel_budget_reached ($${input.vercelReserved31dUsd.toFixed(2)} reserved in 31 days >= $${vercelStopUsd.toFixed(2)}, ${VERCEL_BUDGET_STOP_RATIO * 100}% of $${input.vercelMonthlyBudgetUsd.toFixed(2)})`,
     };
   }
   if (input.dailySpendUsd >= input.dailyBudgetUsd) {

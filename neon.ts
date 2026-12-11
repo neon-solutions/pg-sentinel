@@ -27,6 +27,10 @@ export default defineConfig({
         TPM_INPUT_CEILING: { value: process.env.TPM_INPUT_CEILING ?? "450000", required: true },
         DAILY_BUDGET_USD: { value: process.env.DAILY_BUDGET_USD ?? "500", required: true },
         TOTAL_BUDGET_USD: { value: process.env.TOTAL_BUDGET_USD ?? "50000", required: true },
+        VERCEL_MONTHLY_BUDGET_USD: {
+          value: process.env.VERCEL_MONTHLY_BUDGET_USD ?? "10000",
+          required: true,
+        },
       },
     },
   },

@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS audit_runs (
   finished_at timestamptz
 );
 
+ALTER TABLE audit_runs ADD COLUMN IF NOT EXISTS sandbox_cost_ceiling_usd numeric(10,4) NOT NULL DEFAULT 0;
+
 CREATE INDEX IF NOT EXISTS idx_audit_runs_status ON audit_runs (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_runs_component ON audit_runs (component_id, created_at DESC);
 
@@ -429,14 +431,15 @@ export async function createRun(input: {
   thinkingLevel: string;
   commitSha: string;
   summary: string;
+  sandboxCostCeilingUsd: number;
 }): Promise<AuditRunRow> {
   await ensureSchema();
   const { rows } = await getPool().query<AuditRunRow>(
     `INSERT INTO audit_runs (
        id, component_id, finding_id, stage, engine, verifier_slot,
-       model, thinking_level, commit_sha, status, summary
+       model, thinking_level, commit_sha, status, summary, sandbox_cost_ceiling_usd
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'running', $10)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'running', $10, $11)
      RETURNING *`,
     [
       input.id,
@@ -449,9 +452,18 @@ export async function createRun(input: {
       input.thinkingLevel,
       input.commitSha,
       input.summary,
+      input.sandboxCostCeilingUsd,
     ],
   );
   return rows[0]!;
+}
+
+export async function settleSandboxCost(runId: string, costUsd: number): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `UPDATE audit_runs SET sandbox_cost_ceiling_usd = LEAST(sandbox_cost_ceiling_usd, $2) WHERE id = $1`,
+    [runId, costUsd],
+  );
 }
 
 export async function attachSandbox(runId: string, sandboxId: string): Promise<void> {
@@ -540,6 +552,7 @@ export async function getBudgetMetrics(): Promise<{
   totalSpendUsd: number;
   totalInputTokens: number;
   totalOutputTokens: number;
+  vercelReserved31dUsd: number;
 }> {
   await ensureSchema();
   const { rows } = await getPool().query<{
@@ -549,6 +562,7 @@ export async function getBudgetMetrics(): Promise<{
     total_spend: string;
     total_input: string;
     total_output: string;
+    vercel_reserved: string;
   }>(`
     SELECT
       COALESCE(SUM(input_tokens) FILTER (WHERE recorded_at >= now() - interval '60 seconds'), 0) AS rolling_input,
@@ -556,7 +570,12 @@ export async function getBudgetMetrics(): Promise<{
       COALESCE(SUM(cost_usd) FILTER (WHERE recorded_at >= date_trunc('day', now())), 0) AS daily_spend,
       COALESCE(SUM(cost_usd), 0) AS total_spend,
       COALESCE(SUM(input_tokens), 0) AS total_input,
-      COALESCE(SUM(output_tokens), 0) AS total_output
+      COALESCE(SUM(output_tokens), 0) AS total_output,
+      (
+        SELECT COALESCE(SUM(sandbox_cost_ceiling_usd), 0)
+        FROM audit_runs
+        WHERE created_at >= now() - interval '31 days'
+      ) AS vercel_reserved
     FROM token_ledger
   `);
   const row = rows[0]!;
@@ -567,6 +586,7 @@ export async function getBudgetMetrics(): Promise<{
     totalSpendUsd: Number(row.total_spend),
     totalInputTokens: Number(row.total_input),
     totalOutputTokens: Number(row.total_output),
+    vercelReserved31dUsd: Number(row.vercel_reserved),
   };
 }
 
@@ -864,6 +884,7 @@ export async function getPublicSummary(): Promise<{
     dailyBudgetUsd: number;
     totalBudgetUsd: number;
     tpmInputCeiling: number;
+    vercelMonthlyBudgetUsd: number;
     lastTickAt: Date | null;
   };
   budget: Awaited<ReturnType<typeof getBudgetMetrics>>;
@@ -927,6 +948,7 @@ export async function getPublicSummary(): Promise<{
       dailyBudgetUsd: Number(settings.daily_budget_usd),
       totalBudgetUsd: Number(settings.total_budget_usd),
       tpmInputCeiling: settings.tpm_input_ceiling,
+      vercelMonthlyBudgetUsd: getEnv().VERCEL_MONTHLY_BUDGET_USD,
       lastTickAt: settings.last_tick_at,
     },
     budget,
