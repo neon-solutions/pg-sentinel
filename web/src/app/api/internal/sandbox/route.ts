@@ -5,6 +5,9 @@ import { NextResponse } from "next/server";
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
+const MAX_VCPUS = 4;
+const MAX_TIMEOUT_MS = 45 * 60_000;
+
 function isAuthorized(request: Request): boolean {
   const expectedToken = process.env.FACTORY_TOKEN;
   if (!expectedToken) return false;
@@ -42,10 +45,20 @@ export async function POST(request: Request): Promise<Response> {
         return NextResponse.json({ error: "Missing start request" }, { status: 400 });
       }
       const req = body.request;
+      // The factory's Vercel budget reservations assume at most this shape.
+      if (
+        !(req.vcpus >= 2 && req.vcpus <= MAX_VCPUS) ||
+        !(req.timeoutMs >= 5 * 60_000 && req.timeoutMs <= MAX_TIMEOUT_MS)
+      ) {
+        return NextResponse.json(
+          { error: `vcpus must be 2-${MAX_VCPUS} and timeoutMs 300000-${MAX_TIMEOUT_MS}` },
+          { status: 400 },
+        );
+      }
       const sandbox = await Sandbox.create({
         name: `pgs-${req.runId.replace(/[^a-zA-Z0-9-]/g, "-").slice(0, 48)}`,
-        resources: { vcpus: Math.min(8, Math.max(2, req.vcpus || 4)) },
-        timeout: Math.min(24 * 60 * 60_000, Math.max(5 * 60_000, req.timeoutMs || 45 * 60_000)),
+        resources: { vcpus: req.vcpus },
+        timeout: req.timeoutMs,
         env: req.env,
         networkPolicy: req.allowedHosts.length > 0 ? { allow: req.allowedHosts } : undefined,
       });
