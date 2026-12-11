@@ -26,6 +26,7 @@ export default function OpengraphImage() {
             fill="#34D59A"
           />
         </svg>
+        <div style={{ fontSize: 34 }}>pg-sentinel</div>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 28 }}>
         <div
