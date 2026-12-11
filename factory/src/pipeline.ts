@@ -353,7 +353,7 @@ async function syncActiveRun(run: db.AuditRunRow): Promise<void> {
   if (run.status === "running") {
     if (!(await db.claimRunForCompletion(run.id))) return;
   } else if (Date.now() - run.created_at.getTime() <= timeoutMs + COMPLETING_GRACE_MS) {
-    // Results picked up after the timeout are still being processed by another tick.
+    // Another tick may still be processing a late result; past the grace period its worker is gone.
     return;
   }
   try {
