@@ -27,6 +27,9 @@ const envSchema = z.object({
     .default("postgres/postgres"),
   TARGET_BRANCH: z.string().min(1).default("master"),
   AI_MODELS: modelListSchema.default([...MODEL_IDS]),
+  // Gemini and Claude provider safety layers block the Stage 3 reproduction prompt every time, so
+  // exploitation defaults to the one model that completes it. Add others here if that changes.
+  EXPLOIT_MODELS: modelListSchema.default(["kimi-k3-1-pro"]),
   AI_THINKING_LEVEL: z.enum(["minimal", "low", "medium", "high", "xhigh"]).default("high"),
   MAX_CONCURRENT_RUNS: z.coerce.number().int().min(1).max(8).default(8),
   MAX_CONCURRENT_RUNS_PER_MODEL: z.coerce.number().int().min(1).max(8).default(2),

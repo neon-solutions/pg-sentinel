@@ -148,6 +148,11 @@ function verifierModel(slot: number): ModelId {
   return models[(slot - 1) % models.length]!;
 }
 
+function exploitModel(slot: number): ModelId {
+  const models = getEnv().EXPLOIT_MODELS;
+  return models[(slot - 1) % models.length]!;
+}
+
 async function processFinishedDiscovery(
   run: db.AuditRunRow,
   parsed: z.infer<typeof discoveryOutputSchema>,
@@ -843,7 +848,7 @@ type ExploitLaunch =
 // A failed launch never rethrows: one broken slot can't starve discovery by aborting the tick loop.
 async function launchExploitation(finding: db.FindingRow, slot: 1 | 2 | 3 | 4): Promise<ExploitLaunch> {
   const env = getEnv();
-  const model = verifierModel(slot);
+  const model = exploitModel(slot);
   const label = modelLabel(model);
   const runId = `exp_${randomUUID().slice(0, 12)}`;
   const startedAtMs = Date.now();
@@ -1027,28 +1032,32 @@ export async function tick(): Promise<{
 
   try {
     for (let i = 0; i < availableSlots; i++) {
-      if (env.AI_MODELS.every((m) => (activeByModel.get(m) ?? 0) >= env.MAX_CONCURRENT_RUNS_PER_MODEL)) {
+      const modelsInPlay = [...new Set([...env.AI_MODELS, ...env.EXPLOIT_MODELS])];
+      if (modelsInPlay.every((m) => (activeByModel.get(m) ?? 0) >= env.MAX_CONCURRENT_RUNS_PER_MODEL)) {
         break;
       }
-      const allowedSlots = new Set(
-        ([1, 2, 3, 4] as const).filter(
-          (slot) => (activeByModel.get(verifierModel(slot)) ?? 0) < env.MAX_CONCURRENT_RUNS_PER_MODEL,
-        ),
+      const underCap = (model: ModelId) =>
+        (activeByModel.get(model) ?? 0) < env.MAX_CONCURRENT_RUNS_PER_MODEL;
+      const allowedVerifySlots = new Set(
+        ([1, 2, 3, 4] as const).filter((slot) => underCap(verifierModel(slot))),
       );
-      const nextVerify = await db.nextPendingVerificationSlot(allowedSlots);
+      const nextVerify = await db.nextPendingVerificationSlot(allowedVerifySlots);
       if (nextVerify) {
         started.push(await launchVerification(nextVerify.finding, nextVerify.slot));
         recordModelLaunch(verifierModel(nextVerify.slot));
         continue;
       }
-      const nextExploit = await db.nextPendingExploitSlot(MAX_RUN_ATTEMPTS, allowedSlots);
+      const allowedExploitSlots = new Set(
+        ([1, 2, 3, 4] as const).filter((slot) => underCap(exploitModel(slot))),
+      );
+      const nextExploit = await db.nextPendingExploitSlot(MAX_RUN_ATTEMPTS, allowedExploitSlots);
       if (nextExploit) {
         const launch = await launchExploitation(nextExploit.finding, nextExploit.slot);
         // A failed slot is still free, so retrying inside this tick would spin on it. The next tick retries.
         if (launch.status === "failed") break;
         if (launch.status === "launched") {
           started.push(launch.runId);
-          recordModelLaunch(verifierModel(nextExploit.slot));
+          recordModelLaunch(exploitModel(nextExploit.slot));
         }
         continue;
       }
