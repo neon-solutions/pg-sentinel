@@ -25,6 +25,7 @@ export default defineConfig({
           value: process.env.AI_MODELS ?? "kimi-k3-1-pro,gemini-4-neon,claude-opus-5-5,gpt-6-astra",
           required: true,
         },
+        EXPLOIT_MODELS: { value: process.env.EXPLOIT_MODELS ?? "kimi-k3-1-pro", required: true },
         AI_THINKING_LEVEL: { value: process.env.AI_THINKING_LEVEL ?? "high", required: true },
         MAX_CONCURRENT_RUNS: { value: process.env.MAX_CONCURRENT_RUNS ?? "8", required: true },
         MAX_CONCURRENT_RUNS_PER_MODEL: {
