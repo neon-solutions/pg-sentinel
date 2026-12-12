@@ -235,7 +235,7 @@ export async function ensureSchema(): Promise<void> {
            daily_budget_usd, total_budget_usd, tpm_input_ceiling
          )
          VALUES (1, false, $1, $2, $3, $4, $5, $6)
-         ON CONFLICT (id) DO NOTHING`,
+         ON CONFLICT (id) DO UPDATE SET daily_budget_usd = EXCLUDED.daily_budget_usd`,
         [
           env.TARGET_REPO,
           env.TARGET_BRANCH,

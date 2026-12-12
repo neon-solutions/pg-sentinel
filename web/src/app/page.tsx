@@ -13,6 +13,11 @@ export default async function HomePage() {
     process.env.NEXT_PUBLIC_NEON_REALTIME_URL ?? process.env.NEON_REALTIME_URL ?? null;
 
   return (
-    <RealtimeDashboard realtimeUrl={realtimeUrl} sealed={sealed} initial={initial} />
+    <RealtimeDashboard
+      realtimeUrl={realtimeUrl}
+      sealed={sealed}
+      initial={initial}
+      renderedAtMs={Date.now()}
+    />
   );
 }

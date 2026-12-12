@@ -12,6 +12,7 @@ export interface PublicSettingsRow {
   total_budget_usd: number;
   tpm_input_ceiling: number;
   last_tick_at: string | null;
+  gateway_limited_until: string | null;
   total_spend_usd: number;
   completed_runs: number;
   active_runs: number;
@@ -121,6 +122,7 @@ const SQL_SETTINGS = `
          s.daily_budget_usd::float8 AS daily_budget_usd,
          s.total_budget_usd::float8 AS total_budget_usd,
          s.tpm_input_ceiling, s.last_tick_at::text AS last_tick_at,
+         s.gateway_limited_until::text AS gateway_limited_until,
          a.total_spend_usd::float8 AS total_spend_usd,
          a.completed_runs::int AS completed_runs,
          a.active_runs::int AS active_runs
