@@ -4,13 +4,12 @@ import { createRealtimeClient } from "@neon/realtime/client";
 import { RealtimeProvider, useLiveQuery } from "@neon/realtime-react";
 import { useCallback, useMemo } from "react";
 import {
-  computeDailyLimitState,
   computeDailySpendUsd,
+  isPausedForDay,
   parseTimestampMs,
   resolveComponentDisplayStatus,
   resolveReferenceNowMs,
   resolveRunDisplayStatus,
-  type DailyLimitState,
 } from "@/lib/daily-limit";
 import type {
   InitialDashboardData,
@@ -108,18 +107,17 @@ function Header({ live }: { live: boolean }) {
 function MetaLine({
   settings,
   latestRun,
-  dailyLimit,
+  pausedForDay,
 }: {
   settings: PublicSettingsRow;
   latestRun: PublicRunRow | undefined;
-  dailyLimit: DailyLimitState;
+  pausedForDay: boolean;
 }) {
-  const dailyBudgetLabel = Number(settings.daily_budget_usd).toLocaleString("en-US");
   const parts = [
     `${settings.target_repo}@${settings.last_commit_sha?.slice(0, 7) ?? settings.target_branch}`,
     latestRun && `${latestRun.thinking_level} thinking`,
     settings.paused && "paused",
-    !settings.paused && dailyLimit.pausedForDay && `$${dailyBudgetLabel}/day limit reached · resumes 00:00 UTC`,
+    !settings.paused && pausedForDay && "daily limit reached · resumes 00:00 UTC",
   ].filter(Boolean);
 
   return (
@@ -138,12 +136,12 @@ function Hero({
   settings,
   latestRun,
   models,
-  dailyLimit,
+  pausedForDay,
 }: {
   settings: PublicSettingsRow | undefined;
   latestRun: PublicRunRow | undefined;
   models: readonly PublicModelRow[];
-  dailyLimit: DailyLimitState;
+  pausedForDay: boolean;
 }) {
   const verifiersPerModel = models.length >= 4;
   return (
@@ -163,7 +161,7 @@ function Hero({
         Findings stay private until a maintainer reviews them and reports them to the PostgreSQL
         Security Team. This page shows counts only.
       </p>
-      {settings && <MetaLine settings={settings} latestRun={latestRun} dailyLimit={dailyLimit} />}
+      {settings && <MetaLine settings={settings} latestRun={latestRun} pausedForDay={pausedForDay} />}
     </section>
   );
 }
@@ -194,7 +192,7 @@ function Stats({
   findingCounts,
   tokens,
   dailySpend,
-  dailyLimit,
+  pausedForDay,
   nowMs,
 }: {
   settings: PublicSettingsRow | undefined;
@@ -202,7 +200,7 @@ function Stats({
   findingCounts: PublicFindingCountsRow | undefined;
   tokens: readonly PublicTokenBucketRow[];
   dailySpend: number;
-  dailyLimit: DailyLimitState;
+  pausedForDay: boolean;
   nowMs: number;
 }) {
   const completedRuns = settings?.completed_runs ?? 0;
@@ -223,7 +221,7 @@ function Stats({
       <Stat
         label="Completed runs"
         value={String(completedRuns)}
-        detail={activeRuns === 0 && dailyLimit.pausedForDay ? "Paused until 00:00 UTC" : `${activeRuns} running now`}
+        detail={activeRuns === 0 && pausedForDay ? "Paused until 00:00 UTC" : `${activeRuns} running now`}
       />
       <Stat
         label="AI Gateway spend"
@@ -243,7 +241,7 @@ function Stats({
         label="Subsystems scanned"
         value={`${scanned} / ${components.length}`}
         detail={
-          activeRuns === 0 && dailyLimit.pausedForDay && inProgress > 0
+          activeRuns === 0 && pausedForDay && inProgress > 0
             ? `${inProgress} scheduled tomorrow`
             : `${inProgress} in progress`
         }
@@ -495,28 +493,28 @@ function DashboardView({
   const modelLabels = useMemo(() => new Map(models.map((m) => [m.model, m.label])), [models]);
   const referenceNowMs = resolveReferenceNowMs(renderedAtMs, settings?.last_tick_at);
   const dailySpend = computeDailySpendUsd(tokens, referenceNowMs);
-  const dailyLimit = computeDailyLimitState({ settings, dailySpendUsd: dailySpend, nowMs: referenceNowMs });
+  const pausedForDay = isPausedForDay({ settings, dailySpendUsd: dailySpend, nowMs: referenceNowMs });
   const activeRuns = settings?.active_runs ?? 0;
 
   return (
     <div className="min-h-screen">
       <Header live={live} />
       <main className="mx-auto max-w-6xl px-5 sm:px-8">
-        <Hero settings={settings} latestRun={runs[0]} models={models} dailyLimit={dailyLimit} />
+        <Hero settings={settings} latestRun={runs[0]} models={models} pausedForDay={pausedForDay} />
         <Stats
           settings={settings}
           components={components}
           findingCounts={findingCounts}
           tokens={tokens}
           dailySpend={dailySpend}
-          dailyLimit={dailyLimit}
+          pausedForDay={pausedForDay}
           nowMs={referenceNowMs}
         />
         <div className="mt-14 space-y-14">
           <ModelsTable models={models} />
           <ComponentsTable
             components={components}
-            pausedForDay={dailyLimit.pausedForDay}
+            pausedForDay={pausedForDay}
             activeRuns={activeRuns}
           />
           <div className="grid gap-14 lg:grid-cols-12 lg:gap-10">
@@ -525,7 +523,7 @@ function DashboardView({
                 runs={runs}
                 componentNames={componentNames}
                 modelLabels={modelLabels}
-                pausedForDay={dailyLimit.pausedForDay}
+                pausedForDay={pausedForDay}
                 nowMs={referenceNowMs}
               />
             </div>

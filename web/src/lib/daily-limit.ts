@@ -1,16 +1,11 @@
 import type { PublicRunRow, PublicSettingsRow, PublicTokenBucketRow } from "./queries";
 
-export interface DailyLimitState {
-  pausedForDay: boolean;
-  resumesAtIso: string | null;
-}
-
 // Postgres timestamptz::text uses a space separator and short offset ("2026-12-12 00:00:00+00"),
 // which Safari rejects in Date.parse; normalize to ISO 8601 before parsing.
 export function parseTimestampMs(value: string | null | undefined): number {
   if (!value) return Number.NaN;
-  const trimmed = value.trim();
-  const normalized = trimmed
+  const normalized = value
+    .trim()
     .replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?)/, "$1T$2")
     .replace(/([+-]\d{2})$/, "$1:00");
   return Date.parse(normalized);
@@ -44,29 +39,19 @@ export function computeDailySpendUsd(
   return sum;
 }
 
-export function computeDailyLimitState(input: {
+export function isPausedForDay(input: {
   settings: Pick<PublicSettingsRow, "paused" | "daily_budget_usd" | "gateway_limited_until"> | undefined;
   dailySpendUsd: number;
   nowMs: number;
-}): DailyLimitState {
+}): boolean {
   const { settings, dailySpendUsd, nowMs } = input;
-  if (!settings || settings.paused) {
-    return { pausedForDay: false, resumesAtIso: null };
-  }
+  if (!settings || settings.paused) return false;
 
   const untilMs = parseTimestampMs(settings.gateway_limited_until);
-  if (Number.isFinite(untilMs) && untilMs > nowMs) {
-    return { pausedForDay: true, resumesAtIso: new Date(untilMs).toISOString() };
-  }
+  if (Number.isFinite(untilMs) && untilMs > nowMs) return true;
 
   const dailyBudgetUsd = Number(settings.daily_budget_usd);
-  if (Number.isFinite(dailyBudgetUsd) && dailyBudgetUsd > 0 && dailySpendUsd >= dailyBudgetUsd) {
-    const nextMidnight = new Date(nowMs);
-    nextMidnight.setUTCHours(24, 0, 0, 0);
-    return { pausedForDay: true, resumesAtIso: nextMidnight.toISOString() };
-  }
-
-  return { pausedForDay: false, resumesAtIso: null };
+  return Number.isFinite(dailyBudgetUsd) && dailyBudgetUsd > 0 && dailySpendUsd >= dailyBudgetUsd;
 }
 
 export function resolveComponentDisplayStatus(

@@ -563,14 +563,16 @@ async function throttleRun(
   if (limit === "daily_spend") {
     const resetAt = nextUtcMidnight(occurredAt);
     stillPausedForDay = resetAt.getTime() > Date.now();
-    const until = await db.markGatewayDailyLimitHit(resetAt);
-    if (until) {
-      await postFactoryMessage({
-        channel: "factory-control",
-        actor: "orchestrator",
-        kind: "gateway_daily_limit",
-        text: `Daily AI Gateway budget reached; pausing new launches until 00:00 UTC (${until.toISOString().slice(0, 10)}).`,
-      });
+    if (stillPausedForDay) {
+      const until = await db.markGatewayDailyLimitHit(resetAt);
+      if (until) {
+        await postFactoryMessage({
+          channel: "factory-control",
+          actor: "orchestrator",
+          kind: "gateway_daily_limit",
+          text: `Daily AI Gateway budget reached; pausing new launches until 00:00 UTC (${until.toISOString().slice(0, 10)}).`,
+        });
+      }
     }
   } else if (await db.pauseFactoryIfRunning()) {
     await postFactoryMessage({

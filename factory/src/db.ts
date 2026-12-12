@@ -235,7 +235,7 @@ export async function ensureSchema(): Promise<void> {
            daily_budget_usd, total_budget_usd, tpm_input_ceiling
          )
          VALUES (1, false, $1, $2, $3, $4, $5, $6)
-         ON CONFLICT (id) DO NOTHING`,
+         ON CONFLICT (id) DO UPDATE SET daily_budget_usd = EXCLUDED.daily_budget_usd`,
         [
           env.TARGET_REPO,
           env.TARGET_BRANCH,
@@ -253,9 +253,6 @@ export async function ensureSchema(): Promise<void> {
         open_weights: MODELS[id].openWeights,
       }));
       await pool.query(`UPDATE factory_settings SET models = $1::jsonb WHERE id = 1`, [JSON.stringify(models)]);
-      if (process.env.DAILY_BUDGET_USD !== undefined) {
-        await pool.query(`UPDATE factory_settings SET daily_budget_usd = $1 WHERE id = 1`, [env.DAILY_BUDGET_USD]);
-      }
       for (const component of PG_COMPONENTS) {
         await upsertComponent(pool, component);
       }
