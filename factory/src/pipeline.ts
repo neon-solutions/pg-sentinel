@@ -61,6 +61,7 @@ const exploitOutputSchema = z.object({
 const priorArtOutputSchema = z.object({
   status: z.enum(["known", "novel"]),
   reference: z.string().nullable().optional(),
+  relatedRefs: z.array(z.string()).optional(),
   reasoning: z.string().min(1),
 });
 
@@ -481,6 +482,13 @@ async function processFinishedPriorArt(
   const label = modelLabel(run.model);
   // "known" without a concrete reference can't be deduped responsibly, so it falls through to novel.
   const reference = parsed.reference?.trim() ? parsed.reference.trim() : null;
+  // Adjacent prior art (same component or consequence, different mechanism) doesn't close the candidate,
+  // but it is what a human reporter needs to tell it apart from what already exists, so we keep it on a
+  // novel candidate instead of discarding it. Cap it so one chatty run can't bloat prior_art_ref.
+  const relatedRefs = [
+    ...new Set((parsed.relatedRefs ?? []).map((r) => r.trim()).filter((r) => r.length > 0)),
+  ].slice(0, 5);
+  const relatedText = relatedRefs.length ? ` Adjacent prior art: ${relatedRefs.join(", ")}.` : "";
 
   // The reasoning is the reviewer's only audit trail for the verdict; the run row is private (public
   // queries read discovery-stage runs only), so it is safe to keep it here where get_run/list_runs surface it.
@@ -491,7 +499,7 @@ async function processFinishedPriorArt(
     outputTokens: usage.outputTokens,
     cachedInputTokens: usage.cacheReadTokens,
     costUsd,
-    summary: `Prior-art research (${label}) on ${run.component_id}: ${parsed.status}${reference ? ` (${reference})` : ""}. ${parsed.reasoning.slice(0, 1500)}`,
+    summary: `Prior-art research (${label}) on ${run.component_id}: ${parsed.status}${reference ? ` (${reference})` : ""}.${relatedText} ${parsed.reasoning.slice(0, 1500)}`,
   });
   await db.addComponentSpend(run.component_id, costUsd, { completedRun: true });
 
@@ -518,13 +526,15 @@ async function processFinishedPriorArt(
       text: `Prior-art research closed candidate ${finding.id} on ${finding.component_id}: already reported (${reference}).`,
     });
   } else {
-    // prior_art_ref names the matching CVE/commit for a known candidate only; a novel one carries none.
-    await db.setFindingPriorArt({ findingId: finding.id, priorArt: "novel", reference: null });
+    // A known candidate's prior_art_ref is the matching CVE/commit; a novel one carries the closest
+    // adjacent advisories (if any) so the human reporter can distinguish it, rather than nothing.
+    const novelRef = relatedRefs.length ? relatedRefs.join(", ") : null;
+    await db.setFindingPriorArt({ findingId: finding.id, priorArt: "novel", reference: novelRef });
     await postFactoryMessage({
       channel: "verification",
       actor: "orchestrator",
       kind: "prior_art_novel",
-      text: `Prior-art research (${label}) found no public report for candidate ${finding.id} on ${finding.component_id}; cleared for reproduction.`,
+      text: `Prior-art research (${label}) found no public report for candidate ${finding.id} on ${finding.component_id}; cleared for reproduction.${relatedText}`,
     });
   }
   await db.refreshComponentStatus(run.component_id);

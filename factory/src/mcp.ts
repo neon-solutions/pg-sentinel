@@ -36,7 +36,7 @@ function buildServer(): McpServer {
     "list_findings",
     {
       description:
-        "PRIVATE: List every candidate with its severity, status (verifying, theoretically confirmed, exploiting, confirmed exploitable, already reported, rejected, triage), quorum counts, and per-slot exploit outcomes. A confirmed candidate is researched against public CVEs and the fix history before reproduction; prior_art records that verdict (pending, novel, known) and prior_art_ref the matching CVE or commit for a known one. A candidate shown novel whose prior_art research runs in list_runs all failed was failed open after the attempt cap rather than cleared by a completed search.",
+        "PRIVATE: List every candidate with its severity, status (verifying, theoretically confirmed, exploiting, confirmed exploitable, already reported, rejected, triage), quorum counts, and per-slot exploit outcomes. A confirmed candidate is researched against public CVEs and the fix history before reproduction; prior_art records that verdict (pending, novel, known); prior_art_ref holds the matching CVE/commit for a known one, or, for a novel one, the closest adjacent advisories research found (same component or consequence, different mechanism) that a reporter needs to distinguish it from. A candidate shown novel with an empty prior_art_ref whose prior_art research runs in list_runs all failed was failed open after the attempt cap rather than cleared by a completed search.",
       inputSchema: z.object({
         limit: z.number().int().min(1).max(100).default(25),
       }),
@@ -98,7 +98,7 @@ function buildServer(): McpServer {
     "get_report",
     {
       description:
-        "PRIVATE: Read the full markdown report for a security report. Most await human review and responsible disclosure; one with review_status already_reported was closed because prior-art research matched a public CVE or upstream fix (see prior_art_ref).",
+        "PRIVATE: Read the full markdown report for a security report. Most await human review and responsible disclosure; one with review_status already_reported was closed because prior-art research matched a public CVE or upstream fix (see prior_art_ref). For a report still awaiting review, prior_art_ref may list the closest adjacent advisories (same component or consequence, different mechanism) to distinguish this finding from in the disclosure.",
       inputSchema: z.object({ id: z.string().min(1) }),
     },
     async ({ id }) => {

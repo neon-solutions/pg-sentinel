@@ -200,5 +200,11 @@ describe("dedup prompts", () => {
     expect(prompt).toContain("When unsure, choose \"novel\"");
     // The candidate's specifics must never be sent to an external keyword-search endpoint.
     expect(prompt).not.toContain("nvd.nist.gov");
+    // Enhancements: read the function's own comments/blame, and capture adjacent prior art separately.
+    expect(prompt).toContain("git blame");
+    expect(prompt).toContain("relatedRefs");
+    expect(prompt).toContain("different mechanism");
+    // A hedged in-source comment is doubt, not a safety ruling, so it must not close the candidate.
+    expect(prompt).toContain("perhaps without adequate justification");
   });
 });
