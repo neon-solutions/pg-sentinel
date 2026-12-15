@@ -250,7 +250,7 @@ function Stats({
       <Stat
         label="Confirmed findings"
         value={String(confirmed)}
-        detail={`${verifying} in verification · ${medium} medium · ${alreadyReported} already reported`}
+        detail={`${verifying} in verification · ${medium} medium${alreadyReported > 0 ? ` · ${alreadyReported} already public` : ""}`}
       />
       <Stat
         label="Reproduced in sandbox"

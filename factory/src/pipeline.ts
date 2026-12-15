@@ -479,7 +479,11 @@ async function processFinishedPriorArt(
   if (!run.finding_id) throw new Error(`Prior-art run ${run.id} missing finding_id`);
   const costUsd = usageCostUsd(run, usage);
   const label = modelLabel(run.model);
+  // "known" without a concrete reference can't be deduped responsibly, so it falls through to novel.
+  const reference = parsed.reference?.trim() ? parsed.reference.trim() : null;
 
+  // The reasoning is the reviewer's only audit trail for the verdict; the run row is private (public
+  // queries read discovery-stage runs only), so it is safe to keep it here where get_run/list_runs surface it.
   await db.finishRun({
     runId: run.id,
     status: "completed",
@@ -487,7 +491,7 @@ async function processFinishedPriorArt(
     outputTokens: usage.outputTokens,
     cachedInputTokens: usage.cacheReadTokens,
     costUsd,
-    summary: `Prior-art research (${label}) on ${run.component_id}: ${parsed.status}.`,
+    summary: `Prior-art research (${label}) on ${run.component_id}: ${parsed.status}${reference ? ` (${reference})` : ""}. ${parsed.reasoning.slice(0, 1500)}`,
   });
   await db.addComponentSpend(run.component_id, costUsd, { completedRun: true });
 
@@ -499,8 +503,6 @@ async function processFinishedPriorArt(
     return;
   }
 
-  // "known" without a concrete reference can't be deduped responsibly, so it falls through to novel.
-  const reference = parsed.reference?.trim() ? parsed.reference.trim() : null;
   if (parsed.status === "known" && reference) {
     await db.closeFindingAsAlreadyReported({ findingId: finding.id, reference });
     await postFactoryMessage({
@@ -516,7 +518,8 @@ async function processFinishedPriorArt(
       text: `Prior-art research closed candidate ${finding.id} on ${finding.component_id}: already reported (${reference}).`,
     });
   } else {
-    await db.setFindingPriorArt({ findingId: finding.id, priorArt: "novel", reference });
+    // prior_art_ref names the matching CVE/commit for a known candidate only; a novel one carries none.
+    await db.setFindingPriorArt({ findingId: finding.id, priorArt: "novel", reference: null });
     await postFactoryMessage({
       channel: "verification",
       actor: "orchestrator",
