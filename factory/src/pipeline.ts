@@ -6,6 +6,7 @@ import {
   evaluateQuorum,
   type LaunchGateDecision,
   nextUtcMidnight,
+  normalizePriorArtRefs,
   type SandboxShape,
   sandboxCostCeilingUsd,
   type Severity,
@@ -484,10 +485,8 @@ async function processFinishedPriorArt(
   const reference = parsed.reference?.trim() ? parsed.reference.trim() : null;
   // Adjacent prior art (same component or consequence, different mechanism) doesn't close the candidate,
   // but it is what a human reporter needs to tell it apart from what already exists, so we keep it on a
-  // novel candidate instead of discarding it. Cap it so one chatty run can't bloat prior_art_ref.
-  const relatedRefs = [
-    ...new Set((parsed.relatedRefs ?? []).map((r) => r.trim()).filter((r) => r.length > 0)),
-  ].slice(0, 5);
+  // novel candidate instead of discarding it.
+  const relatedRefs = normalizePriorArtRefs(parsed.relatedRefs);
   const relatedText = relatedRefs.length ? ` Adjacent prior art: ${relatedRefs.join(", ")}.` : "";
 
   // The reasoning is the reviewer's only audit trail for the verdict; the run row is private (public
@@ -526,8 +525,6 @@ async function processFinishedPriorArt(
       text: `Prior-art research closed candidate ${finding.id} on ${finding.component_id}: already reported (${reference}).`,
     });
   } else {
-    // A known candidate's prior_art_ref is the matching CVE/commit; a novel one carries the closest
-    // adjacent advisories (if any) so the human reporter can distinguish it, rather than nothing.
     const novelRef = relatedRefs.length ? relatedRefs.join(", ") : null;
     await db.setFindingPriorArt({ findingId: finding.id, priorArt: "novel", reference: novelRef });
     await postFactoryMessage({

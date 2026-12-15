@@ -3,7 +3,9 @@ import {
   classifyDiscoverySeverity,
   evaluateLaunchGate,
   evaluateQuorum,
+  MAX_PRIOR_ART_REF_LEN,
   nextUtcMidnight,
+  normalizePriorArtRefs,
   sandboxCostCeilingUsd,
   summarizeExploitSlots,
 } from "../src/budget.ts";
@@ -200,11 +202,17 @@ describe("dedup prompts", () => {
     expect(prompt).toContain("When unsure, choose \"novel\"");
     // The candidate's specifics must never be sent to an external keyword-search endpoint.
     expect(prompt).not.toContain("nvd.nist.gov");
-    // Enhancements: read the function's own comments/blame, and capture adjacent prior art separately.
     expect(prompt).toContain("git blame");
     expect(prompt).toContain("relatedRefs");
     expect(prompt).toContain("different mechanism");
-    // A hedged in-source comment is doubt, not a safety ruling, so it must not close the candidate.
     expect(prompt).toContain("perhaps without adequate justification");
+  });
+
+  it("normalizes adjacent prior-art refs: trims, drops blanks, dedupes, bounds length, caps count", () => {
+    expect(normalizePriorArtRefs(undefined)).toEqual([]);
+    expect(normalizePriorArtRefs(["  CVE-2010-3433 ", "", "   "])).toEqual(["CVE-2010-3433"]);
+    expect(normalizePriorArtRefs(["CVE-1", "CVE-1", " CVE-1 "])).toEqual(["CVE-1"]);
+    expect(normalizePriorArtRefs(["a", "b", "c", "d", "e", "f", "g"])).toEqual(["a", "b", "c", "d", "e"]);
+    expect(normalizePriorArtRefs([`x${"y".repeat(500)}`])[0]).toHaveLength(MAX_PRIOR_ART_REF_LEN);
   });
 });

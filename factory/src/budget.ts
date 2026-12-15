@@ -240,3 +240,21 @@ export function evaluateQuorum(votes: readonly VerificationVote[]): QuorumResult
     summary: `Mixed quorum (${confirmed.length}/${total} confirmed, ${rejected.length} rejected); held out of high-priority reports.`,
   };
 }
+
+// Adjacent prior-art references come straight from a model, so trim them, bound each so one runaway
+// entry can't bloat the stored field, drop blanks and duplicates, and keep at most a handful in order.
+export const MAX_PRIOR_ART_REFS = 5;
+export const MAX_PRIOR_ART_REF_LEN = 200;
+
+export function normalizePriorArtRefs(refs: readonly string[] | undefined): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of refs ?? []) {
+    const ref = raw.trim().slice(0, MAX_PRIOR_ART_REF_LEN);
+    if (ref.length === 0 || seen.has(ref)) continue;
+    seen.add(ref);
+    out.push(ref);
+    if (out.length === MAX_PRIOR_ART_REFS) break;
+  }
+  return out;
+}

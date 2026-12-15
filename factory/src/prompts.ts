@@ -59,21 +59,21 @@ Candidate on \`postgres/postgres\` \`master\` (commit \`${finding.commitSha}\`):
 ${finding.callChain ? `- Claimed call chain: ${finding.callChain}\n` : ""}${finding.verifiedCallChain ? `- Quorum-verified call chain: ${finding.verifiedCallChain}\n` : ""}
 This is defensive source analysis: do NOT write exploit scripts, weaponized payloads, or crash PoCs. Compare the candidate against prior art and report, nothing more. Use only these sources, all of which keep the candidate's specifics local and never transmit them to a third party:
 - Git history (the current directory is a blobless clone of the target repo with recent history): \`git log --oneline\`, \`git log --oneline --grep=<term>\`, and \`git log --oneline -- <path>\` find a commit that already fixes this issue or cites a CVE. A fix already on \`master\` means the candidate's code is stale or the issue is handled; a CVE reference names the public report.
-- The reported function and the code around it. Read it in the checked-out tree, and run \`git blame -L\` or \`git log -L :<symbol>:<path>\` on it. PostgreSQL routinely documents a design decision in a comment or in the commit that introduced the code. A comment or commit that declares this exact behavior deliberate and SAFE is prior art. A comment that merely describes the behavior, or hedges about it (e.g. "we assume ... perhaps without adequate justification"), is NOT a safety ruling: it is doubt, so the candidate stays novel and the comment goes in "relatedRefs".
+- The reported function and the code around it. Read it in the checked-out tree, and run \`git blame -L\` or \`git log -L :<symbol>:<path>\` on it. PostgreSQL routinely documents a design decision in a comment or in the introducing commit; that context tells you whether the candidate is genuinely new. A comment is not a fix: one that describes or hedges about the behavior (e.g. "we assume ... perhaps without adequate justification") leaves the candidate novel. Record such a comment in "relatedRefs" as \`file:line\` so the reporter sees what upstream already knows.
 - The official PostgreSQL CVE list: \`curl -s https://www.postgresql.org/support/security/\` returns the full published list (every CVE with its affected component, description, and fixed-in versions) in one candidate-agnostic request. Fetch it whole and match it against this candidate locally; do not send the candidate's function name, file, or summary to any external service.
 
 Decide:
-- "known" ONLY with a concrete reference to THIS issue (same mechanism in the same code): a CVE id from the PostgreSQL list, an upstream fix commit, or an in-source comment/commit that declares this exact security behavior deliberate and safe. Put it in "reference".
-- "novel" when none of the above covers this specific issue. Leave "reference" null.
-- Either way, list in "relatedRefs" every ADJACENT prior art you found: an advisory or fix commit in the same file or function, or one with the same security consequence reached by a DIFFERENT mechanism (e.g. a past privilege-escalation CVE in this component by another route), plus any in-source comment that documents the mechanism without ruling it safe. Adjacent prior art does not make the candidate "known"; it is exactly what a human reporter needs to distinguish this candidate from what already exists. Use [] when you found none.
+- "known" ONLY with a concrete reference to THIS issue (same mechanism in the same code): a CVE id from the PostgreSQL list or an upstream fix commit hash. Put it in "reference".
+- "novel" when neither the CVE list nor the fix history covers this specific issue. Leave "reference" null.
+- Either way, list in "relatedRefs" every ADJACENT prior art you found: an advisory or fix commit in the same file or function, or one with the same security consequence reached by a DIFFERENT mechanism (e.g. a past privilege-escalation CVE in this component by another route), plus any in-source comment that documents the mechanism without fixing it. Adjacent prior art does not make the candidate "known"; it is exactly what a human reporter needs to distinguish this candidate from what already exists. Use [] when you found none.
 - When unsure, choose "novel": a wrongly-closed candidate is worse than a redundant reproduction.
 
 Output ONLY a single JSON object (no markdown fences, no trailing commentary):
 {
   "status": "known" | "novel",
-  "reference": "the CVE id, commit sha, or in-source comment/commit documenting THIS exact issue as fixed or deliberately-safe; null when novel",
+  "reference": "the CVE id or upstream fix commit documenting THIS exact issue; null when novel",
   "relatedRefs": ["adjacent prior art: CVE id, commit sha, URL, or file:line of a comment — same component or same consequence but a different mechanism; [] when none"],
-  "reasoning": "What you searched and found: the exact CVE/commit/comment for the verdict, how each adjacent ref differs from this candidate, or the searches that came up empty."
+  "reasoning": "What you searched and found: the exact CVE/commit for the verdict, how each adjacent ref differs from this candidate, or the searches that came up empty."
 }`;
 }
 
