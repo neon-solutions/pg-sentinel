@@ -221,6 +221,17 @@ WHERE channel = '#verification' OR left(body, 5) = '[ver_' OR (kind = 'run_faile
 UPDATE factory_feed
 SET body = regexp_replace(body, ': [0-9]+ major[+] queued for 4-agent verification, [0-9]+ medium logged, [0-9]+ below-medium discarded[.]', '.')
 WHERE kind = 'discovery_completed' AND body LIKE '%major+ queued%';
+
+-- Prior-art gate: a confirmed candidate is researched against public CVEs and the fix history before
+-- the expensive Stage 3 build. 'pending' until researched, then 'novel' (proceeds) or 'known' (closed).
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS prior_art text NOT NULL DEFAULT 'pending';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS prior_art_ref text;
+ALTER TABLE security_reports ADD COLUMN IF NOT EXISTS prior_art text NOT NULL DEFAULT 'pending';
+ALTER TABLE security_reports ADD COLUMN IF NOT EXISTS prior_art_ref text;
+
+-- One prior-art research run per candidate at a time.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_runs_active_prior_art ON audit_runs (finding_id)
+  WHERE stage = 'prior_art' AND status IN ('running', 'completing');
 `;
 
 export async function ensureSchema(): Promise<void> {
@@ -315,7 +326,7 @@ export interface AuditRunRow {
   id: string;
   component_id: string;
   finding_id: string | null;
-  stage: "discovery" | "verification" | "exploitation";
+  stage: "discovery" | "verification" | "prior_art" | "exploitation";
   engine: "deepsec" | "pi";
   verifier_slot: number | null;
   model: string;
@@ -356,6 +367,8 @@ export interface FindingRow {
   summary: string;
   call_chain: string | null;
   recommended_fix: string | null;
+  prior_art: string;
+  prior_art_ref: string | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -372,6 +385,8 @@ export interface SecurityReportRow {
   exploit_status: string;
   exploit_evidence: string | null;
   exploited_at: Date | null;
+  prior_art: string;
+  prior_art_ref: string | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -585,7 +600,7 @@ export async function createRun(input: {
   id: string;
   componentId: string;
   findingId?: string;
-  stage: "discovery" | "verification" | "exploitation";
+  stage: "discovery" | "verification" | "prior_art" | "exploitation";
   engine: "deepsec" | "pi";
   verifierSlot?: number;
   model: string;
@@ -823,10 +838,103 @@ export async function recordDiscoveryFinding(input: {
   return { id, inserted: true };
 }
 
+export interface KnownFindingDigest {
+  severity: string;
+  status: string;
+  title: string;
+  file_path: string;
+  symbol_name: string | null;
+}
+
+// Feeds a scan the issues already catalogued in its component so the discovery agent spends its turn
+// on new ground instead of re-reporting what the fingerprint would only drop on insert anyway.
+export async function listComponentKnownFindings(
+  componentId: string,
+  limit = 120,
+): Promise<KnownFindingDigest[]> {
+  await ensureSchema();
+  const { rows } = await getPool().query<KnownFindingDigest>(
+    `SELECT severity, status, title, file_path, symbol_name
+     FROM findings WHERE component_id = $1
+     ORDER BY created_at DESC LIMIT $2`,
+    [componentId, limit],
+  );
+  return rows;
+}
+
 // Verification and the public counts both wait for the next UTC day. Verification launched right after a
 // discovery run, or a count that moved when it finished, would show which subsystem the candidate is in:
 // verification spend and the discovery runs it holds back are public.
 const FOUND_BEFORE_TODAY = "created_at < date_trunc('day', now())";
+
+// The prior-art research pass runs once per confirmed candidate, before any Stage 3 build, and gates it.
+export async function nextPendingPriorArtFinding(): Promise<FindingRow | undefined> {
+  await ensureSchema();
+  const { rows } = await getPool().query<FindingRow>(
+    `SELECT * FROM findings f
+     WHERE f.status = 'confirmed_report' AND f.prior_art = 'pending' AND ${FOUND_BEFORE_TODAY}
+       AND NOT EXISTS (
+         SELECT 1 FROM audit_runs r
+         WHERE r.finding_id = f.id AND r.stage = 'prior_art'
+           AND r.status IN ('running', 'completing', 'completed')
+       )
+     ORDER BY f.updated_at ASC
+     LIMIT 1`,
+  );
+  return rows[0];
+}
+
+export async function countFailedPriorArtRuns(findingId: string): Promise<number> {
+  await ensureSchema();
+  const { rows } = await getPool().query<{ n: string }>(
+    `SELECT COUNT(*) AS n FROM audit_runs
+     WHERE finding_id = $1 AND stage = 'prior_art' AND status = 'failed'`,
+    [findingId],
+  );
+  return Number(rows[0]!.n);
+}
+
+// A novel candidate keeps its confirmed_report status and becomes eligible for Stage 3; the reference,
+// when the research pass found one, rides along on both the finding and its report for the reviewer.
+export async function setFindingPriorArt(input: {
+  findingId: string;
+  priorArt: "novel" | "known";
+  reference: string | null;
+}): Promise<void> {
+  await ensureSchema();
+  const pool = getPool();
+  await pool.query(
+    `UPDATE findings SET prior_art = $2, prior_art_ref = COALESCE($3, prior_art_ref), updated_at = now() WHERE id = $1`,
+    [input.findingId, input.priorArt, input.reference],
+  );
+  await pool.query(
+    `UPDATE security_reports SET prior_art = $2, prior_art_ref = COALESCE($3, prior_art_ref), updated_at = now() WHERE finding_id = $1`,
+    [input.findingId, input.priorArt, input.reference],
+  );
+}
+
+// A candidate that matches a public CVE or an upstream fix is closed as done and never reaches Stage 3.
+export async function closeFindingAsAlreadyReported(input: {
+  findingId: string;
+  reference: string | null;
+}): Promise<void> {
+  await ensureSchema();
+  const pool = getPool();
+  await pool.query(
+    `UPDATE findings SET status = 'already_reported', prior_art = 'known',
+       prior_art_ref = COALESCE($2, prior_art_ref), updated_at = now() WHERE id = $1`,
+    [input.findingId, input.reference],
+  );
+  await pool.query(
+    `UPDATE public_findings_ledger SET status = 'already_reported', updated_at = now() WHERE id = $1`,
+    [input.findingId],
+  );
+  await pool.query(
+    `UPDATE security_reports SET review_status = 'already_reported', prior_art = 'known',
+       prior_art_ref = COALESCE($2, prior_art_ref), updated_at = now() WHERE finding_id = $1`,
+    [input.findingId, input.reference],
+  );
+}
 
 export async function nextPendingVerificationSlot(
   allowedSlots: ReadonlySet<1 | 2 | 3 | 4>,
@@ -930,7 +1038,7 @@ export async function nextPendingExploitSlot(
      SET status = 'exploiting', updated_at = now()
      WHERE id = (
        SELECT f.id FROM findings f
-       WHERE f.status = 'confirmed_report' AND ${FOUND_BEFORE_TODAY}
+       WHERE f.status = 'confirmed_report' AND f.prior_art = 'novel' AND ${FOUND_BEFORE_TODAY}
          AND NOT EXISTS (SELECT 1 FROM audit_runs r WHERE r.finding_id = f.id AND r.stage = 'exploitation')
        ORDER BY f.updated_at ASC
        LIMIT 1
@@ -1263,6 +1371,7 @@ export async function getPublicSummary(): Promise<{
     confirmedExploitable: number;
     verifyingCandidates: number;
     mediumLogged: number;
+    alreadyReported: number;
     filteredNoise: number;
   };
 }> {
@@ -1289,6 +1398,7 @@ export async function getPublicSummary(): Promise<{
       exploitable: string;
       verifying: string;
       medium_logged: string;
+      already_reported: string;
       rejected: string;
     }>(`
       SELECT
@@ -1296,6 +1406,7 @@ export async function getPublicSummary(): Promise<{
         COUNT(*) FILTER (WHERE status = 'confirmed_exploitable') AS exploitable,
         COUNT(*) FILTER (WHERE status = 'verifying') AS verifying,
         COUNT(*) FILTER (WHERE status = 'logged_medium') AS medium_logged,
+        COUNT(*) FILTER (WHERE status = 'already_reported') AS already_reported,
         COUNT(*) FILTER (WHERE status IN ('rejected', 'needs_triage')) AS rejected
       FROM public_findings_ledger
       WHERE ${FOUND_BEFORE_TODAY}
@@ -1328,6 +1439,7 @@ export async function getPublicSummary(): Promise<{
       confirmedExploitable: Number(f.exploitable),
       verifyingCandidates: Number(f.verifying),
       mediumLogged: Number(f.medium_logged),
+      alreadyReported: Number(f.already_reported),
       filteredNoise: Number(r.discarded) + Number(f.rejected),
     },
   };

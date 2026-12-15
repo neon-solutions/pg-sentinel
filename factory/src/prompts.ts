@@ -1,4 +1,5 @@
 import type { PostgresComponent } from "./components.ts";
+import type { KnownFindingDigest } from "./db.ts";
 
 export interface CandidateFindingContext {
   readonly id: string;
@@ -24,6 +25,52 @@ Strict anti-noise rules:
   - medium: non-superuser DoS / assertion crash without memory corruption, limited info leak, or constrained edge-case bug
   - low: hardening opportunities without clear attacker impact
 - Defensive analysis only: do NOT write exploit scripts, weaponized payloads, or crash PoCs. Describe the root cause, call chain, and recommended defensive C patch.`;
+}
+
+// Fed to a discovery scan so it skips what its component already holds. The fingerprint drops exact
+// duplicates on insert; this keeps the agent from burning its turn rediscovering them in the first place.
+export function buildKnownFindingsSection(known: readonly KnownFindingDigest[]): string {
+  if (known.length === 0) {
+    return "Already catalogued in this component: none yet. Every issue you report is new ground.";
+  }
+  const lines = known.map((k) => {
+    const where = k.symbol_name ? `${k.file_path} (${k.symbol_name})` : k.file_path;
+    return `- [${k.severity}/${k.status}] ${k.title} — ${where}`;
+  });
+  return `Already catalogued in this component (${known.length}); do NOT re-report these. Spend your turn on vulnerabilities not in this list:
+${lines.join("\n")}`;
+}
+
+// Runs once per confirmed candidate before Stage 3. "known" closes it as a duplicate of a public report or
+// an upstream fix; "novel" sends it to reproduction. Saving a wasted exploit build is the whole point.
+export function buildPriorArtPrompt(
+  finding: CandidateFindingContext & { verifiedCallChain?: string | null },
+): string {
+  return `You are a defensive security researcher checking whether a confirmed PostgreSQL vulnerability candidate has ALREADY been publicly reported or fixed, before anyone spends effort reproducing it. Calling it "known" skips a full exploit build; calling it "novel" sends it to reproduction, so weigh the evidence and only decide "known" when you can point to the specific prior report or fix.
+
+Candidate on \`postgres/postgres\` \`master\` (commit \`${finding.commitSha}\`):
+- Component: ${finding.componentId}
+- Title: ${finding.title}
+- Severity: ${finding.severity}
+- File: ${finding.filePath}${finding.symbolName ? ` (${finding.symbolName})` : ""}
+- Summary: ${finding.summary}
+${finding.callChain ? `- Claimed call chain: ${finding.callChain}\n` : ""}${finding.verifiedCallChain ? `- Quorum-verified call chain: ${finding.verifiedCallChain}\n` : ""}
+Resources (the current directory is a blobless clone of the target repo with recent history):
+- Git history: \`git log --oneline\`, \`git log --oneline --grep=<term>\`, and \`git log --oneline -- <path>\` find a commit that already fixes this issue or cites a CVE. A fix already on \`master\` means the candidate's code is stale or the issue is handled; a CVE reference names the public report.
+- PostgreSQL CVE list: \`curl -s https://www.postgresql.org/support/security/\` lists every published CVE with its affected component and fixed-in versions.
+- NVD keyword search: \`curl -s 'https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch=postgresql+<term>'\` returns matching CVEs as JSON. Search by the function name, the file, and the vulnerability class.
+
+Decide:
+- "known" ONLY with a concrete reference (a CVE id, an upstream commit hash, or a security-page URL) describing THIS issue (same mechanism in the same code), whether already fixed or publicly pending. Put it in "reference".
+- "novel" when a diligent search finds no public report or fix for this specific issue. Leave "reference" null.
+- When unsure, choose "novel": a wrongly-closed candidate is worse than a redundant reproduction.
+
+Output ONLY a single JSON object (no markdown fences, no trailing commentary):
+{
+  "status": "known" | "novel",
+  "reference": "CVE-2026-XXXXX, an upstream commit sha, or a URL; null when novel",
+  "reasoning": "What you searched and found: cite the exact CVE/commit, or state the searches that came up empty."
+}`;
 }
 
 export function buildExploitPrompt(

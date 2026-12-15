@@ -7,9 +7,12 @@ import { PI_PACKAGE, piRunCommands, piSandboxFiles } from "./pi-run.ts";
 import {
   buildDiscoveryPromptAppend,
   buildExploitPrompt,
+  buildKnownFindingsSection,
+  buildPriorArtPrompt,
   buildVerificationPrompt,
   type CandidateFindingContext,
 } from "./prompts.ts";
+import type { KnownFindingDigest } from "./db.ts";
 
 export interface SandboxStartRequest {
   readonly runId: string;
@@ -32,6 +35,8 @@ export const DISCOVERY_SANDBOX: SandboxShape = { vcpus: 4, timeoutMs: 45 * 60_00
 export const VERIFICATION_SANDBOX: SandboxShape = { vcpus: 4, timeoutMs: 25 * 60_000 };
 // The broker caps at 45 minutes; the measured toolchain (apt + clone + full build + initdb) takes ~4.
 export const EXPLOIT_SANDBOX: SandboxShape = { vcpus: 4, timeoutMs: 45 * 60_000 };
+// Prior-art research reads git history and queries CVE databases; no build, so it stays small and short.
+export const PRIOR_ART_SANDBOX: SandboxShape = { vcpus: 2, timeoutMs: 15 * 60_000 };
 // The agent needs at least this much of the sandbox lifetime after the build or the run fails loudly.
 const EXPLOIT_MIN_AGENT_SECONDS = 600;
 
@@ -116,6 +121,14 @@ const SANDBOX_ALLOWED_HOSTS = ["github.com", "objects.githubusercontent.com", "r
 // Ubuntu archive hosts serve apt over plain HTTP; the sandbox firewall only proxies HTTPS, so the
 // exploit script rewrites the sources to https:// before installing the build toolchain.
 const APT_ALLOWED_HOSTS = ["archive.ubuntu.com", "security.ubuntu.com"];
+// Public CVE and advisory sources the prior-art pass queries to recognise an already-reported issue.
+const PRIOR_ART_ALLOWED_HOSTS = [
+  "services.nvd.nist.gov",
+  "nvd.nist.gov",
+  "www.postgresql.org",
+  "www.cve.org",
+  "cveawg.mitre.org",
+];
 
 // Stage 3 needs a live server, not just the source: install the toolchain, build PostgreSQL with
 // assertions, start a socket-only instance, then hand the agent whatever time is left.
@@ -175,11 +188,43 @@ echo "[pg-sentinel] Exploit confirmation with pi (${input.modelRef}, thinking=${
 ${piRunCommands({ modelRef: input.modelRef, thinking: input.thinking, promptFile: input.promptFile })}`;
 }
 
+// Prior-art research needs the commit history and CVE databases, not a build: a blobless clone with a
+// few years of history keeps it light while leaving `git log` and `git log -- <path>` fully usable.
+function priorArtSandboxScript(input: {
+  repo: string;
+  modelRef: string;
+  thinking: string;
+  promptFile: string;
+  timeoutMs: number;
+}): string {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+DEADLINE=$(( $(date +%s) + ${Math.floor(input.timeoutMs / 1000) - 120} ))
+mkdir -p /tmp/out ~/.pi/agent
+exec > /tmp/out/run.log 2>&1
+trap 'code=$?; echo "$code" > /tmp/out/status.tmp && mv /tmp/out/status.tmp /tmp/out/status' EXIT
+
+cp /tmp/config/models.json ~/.pi/agent/models.json
+export PI_CODING_AGENT_DIR="$HOME/.pi/agent"
+
+echo "[pg-sentinel] Installing ${PI_PACKAGE}"
+npm install --no-audit --no-fund --prefix /tmp/tools ${PI_PACKAGE} >/tmp/out/npm-install.log 2>&1
+export PATH="/tmp/tools/node_modules/.bin:$PATH"
+
+echo "[pg-sentinel] Cloning ${input.repo} history for prior-art research"
+git clone --quiet --filter=blob:none --shallow-since="3 years ago" "https://github.com/${input.repo}.git" /tmp/postgres
+cd /tmp/postgres
+
+echo "[pg-sentinel] Prior-art research with pi (${input.modelRef}, thinking=${input.thinking})"
+${piRunCommands({ modelRef: input.modelRef, thinking: input.thinking, promptFile: input.promptFile })}`;
+}
+
 export async function startDiscoverySandbox(input: {
   runId: string;
   component: PostgresComponent;
   commitSha: string;
   model: ModelId;
+  knownFindings: KnownFindingDigest[];
 }): Promise<string> {
   const env = getEnv();
   const gatewayHost = new URL(env.NEON_AI_GATEWAY_BASE_URL).hostname;
@@ -189,6 +234,8 @@ ${buildDiscoveryPromptAppend(input.component)}
 Target repository: ${env.TARGET_REPO} @ ${input.commitSha} (checked out in the current directory)
 Target component: ${input.component.name} (${input.component.id})
 Scoped paths to audit: ${input.component.paths.join(", ")}
+
+${buildKnownFindingsSection(input.knownFindings)}
 
 Instructions:
 1. Read the C source files in the scoped paths above. Focus strictly on the trust boundary: ${input.component.trustBoundary}
@@ -277,6 +324,42 @@ export async function startVerificationSandbox(input: {
       },
       allowedHosts: [gatewayHost, ...SANDBOX_ALLOWED_HOSTS],
       ...VERIFICATION_SANDBOX,
+    },
+  });
+
+  return response.sandboxId;
+}
+
+export async function startPriorArtSandbox(input: {
+  runId: string;
+  finding: CandidateFindingContext & { verifiedCallChain?: string | null };
+  model: ModelId;
+}): Promise<string> {
+  const env = getEnv();
+  const gatewayHost = new URL(env.NEON_AI_GATEWAY_BASE_URL).hostname;
+
+  const response = await callSandboxBroker<{ sandboxId: string }>({
+    action: "start",
+    request: {
+      runId: input.runId,
+      files: {
+        "/tmp/config/models.json": buildPiModelsJson(env.NEON_AI_GATEWAY_BASE_URL, input.model),
+        "/tmp/config/prior-art-prompt.md": buildPriorArtPrompt(input.finding),
+        ...piSandboxFiles(),
+      },
+      script: priorArtSandboxScript({
+        repo: env.TARGET_REPO,
+        modelRef: piModelRef(input.model),
+        thinking: env.AI_THINKING_LEVEL,
+        promptFile: "/tmp/config/prior-art-prompt.md",
+        timeoutMs: PRIOR_ART_SANDBOX.timeoutMs,
+      }),
+      env: {
+        NEON_AI_GATEWAY_TOKEN: env.NEON_AI_GATEWAY_TOKEN,
+        NEON_AI_GATEWAY_BASE_URL: env.NEON_AI_GATEWAY_BASE_URL,
+      },
+      allowedHosts: [gatewayHost, ...SANDBOX_ALLOWED_HOSTS, ...PRIOR_ART_ALLOWED_HOSTS],
+      ...PRIOR_ART_SANDBOX,
     },
   });
 

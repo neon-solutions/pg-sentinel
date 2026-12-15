@@ -36,7 +36,7 @@ function buildServer(): McpServer {
     "list_findings",
     {
       description:
-        "PRIVATE: List every candidate with its severity, status (verifying, theoretically confirmed, exploiting, confirmed exploitable, rejected, triage), quorum counts, and per-slot exploit outcomes. This is the per-candidate view of where each issue sits between theoretical and practical confirmation.",
+        "PRIVATE: List every candidate with its severity, status (verifying, theoretically confirmed, exploiting, confirmed exploitable, already reported, rejected, triage), quorum counts, and per-slot exploit outcomes. A confirmed candidate is researched against public CVEs and the fix history before reproduction; prior_art records that verdict (pending, novel, known) and prior_art_ref the matching CVE or commit for a known one.",
       inputSchema: z.object({
         limit: z.number().int().min(1).max(100).default(25),
       }),
@@ -47,7 +47,7 @@ function buildServer(): McpServer {
   mcp.registerTool(
     "list_runs",
     {
-      description: "List recent discovery, 4-agent verification, and exploit-confirmation runs.",
+      description: "List recent discovery, 4-agent verification, prior-art research, and exploit-confirmation runs.",
       inputSchema: z.object({
         limit: z.number().int().min(1).max(100).default(25),
       }),

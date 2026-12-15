@@ -51,6 +51,7 @@ export interface PublicFindingCountsRow {
   exploited: number;
   verifying: number;
   medium: number;
+  already_reported: number;
 }
 
 export interface PublicModelRow {
@@ -208,7 +209,8 @@ const SQL_FINDING_COUNTS = `
          COUNT(*) FILTER (WHERE status IN ('confirmed_report', 'exploiting', 'confirmed_exploitable'))::int AS confirmed,
          COUNT(*) FILTER (WHERE status = 'confirmed_exploitable')::int AS exploited,
          COUNT(*) FILTER (WHERE status = 'verifying')::int AS verifying,
-         COUNT(*) FILTER (WHERE status = 'logged_medium')::int AS medium
+         COUNT(*) FILTER (WHERE status = 'logged_medium')::int AS medium,
+         COUNT(*) FILTER (WHERE status = 'already_reported')::int AS already_reported
   FROM public_findings_ledger
   WHERE ${PUBLIC_FINDINGS_AS_OF_TODAY}
 `;
