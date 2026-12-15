@@ -58,6 +58,12 @@ const exploitOutputSchema = z.object({
   notes: z.string().optional(),
 });
 
+const priorArtOutputSchema = z.object({
+  status: z.enum(["known", "novel"]),
+  reference: z.string().nullable().optional(),
+  reasoning: z.string().min(1),
+});
+
 async function fetchTargetCommitSha(repo: string, branch: string): Promise<string | null> {
   try {
     const res = await fetch(`https://api.github.com/repos/${repo}/commits/${branch}`, {
@@ -463,9 +469,78 @@ async function settleExploitation(findingId: string): Promise<void> {
   await db.refreshComponentStatus(finding.component_id);
 }
 
+// Research a confirmed candidate against public CVEs and the fix history before any Stage 3 build.
+// "known" closes it as a duplicate; "novel" clears it for reproduction.
+async function processFinishedPriorArt(
+  run: db.AuditRunRow,
+  parsed: z.infer<typeof priorArtOutputSchema>,
+  usage: PiUsage,
+): Promise<void> {
+  if (!run.finding_id) throw new Error(`Prior-art run ${run.id} missing finding_id`);
+  const costUsd = usageCostUsd(run, usage);
+  const label = modelLabel(run.model);
+  // "known" without a concrete reference can't be deduped responsibly, so it falls through to novel.
+  const reference = parsed.reference?.trim() ? parsed.reference.trim() : null;
+
+  // The reasoning is the reviewer's only audit trail for the verdict; the run row is private (public
+  // queries read discovery-stage runs only), so it is safe to keep it here where get_run/list_runs surface it.
+  await db.finishRun({
+    runId: run.id,
+    status: "completed",
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    cachedInputTokens: usage.cacheReadTokens,
+    costUsd,
+    summary: `Prior-art research (${label}) on ${run.component_id}: ${parsed.status}${reference ? ` (${reference})` : ""}. ${parsed.reasoning.slice(0, 1500)}`,
+  });
+  await db.addComponentSpend(run.component_id, costUsd, { completedRun: true });
+
+  const finding = await db.getFindingById(run.finding_id);
+  if (!finding) throw new Error(`Prior-art run ${run.id} references missing finding ${run.finding_id}`);
+  // A fail-open path or an overlapping run may already have moved this candidate off pending.
+  if (finding.status !== "confirmed_report" || finding.prior_art !== "pending") {
+    await db.refreshComponentStatus(run.component_id);
+    return;
+  }
+
+  if (parsed.status === "known" && reference) {
+    await db.closeFindingAsAlreadyReported({ findingId: finding.id, reference });
+    await postFactoryMessage({
+      channel: "escalations",
+      actor: "orchestrator",
+      kind: "prior_art_known",
+      text: `Candidate ${finding.id} on ${finding.component_id} (${finding.file_path}) matches prior art (${reference}); closed as already reported before reproduction. ${parsed.reasoning.slice(0, 400)}`,
+    });
+    await postFactoryMessage({
+      channel: "verification",
+      actor: "orchestrator",
+      kind: "prior_art_known",
+      text: `Prior-art research closed candidate ${finding.id} on ${finding.component_id}: already reported (${reference}).`,
+    });
+  } else {
+    // prior_art_ref names the matching CVE/commit for a known candidate only; a novel one carries none.
+    await db.setFindingPriorArt({ findingId: finding.id, priorArt: "novel", reference: null });
+    await postFactoryMessage({
+      channel: "verification",
+      actor: "orchestrator",
+      kind: "prior_art_novel",
+      text: `Prior-art research (${label}) found no public report for candidate ${finding.id} on ${finding.component_id}; cleared for reproduction.`,
+    });
+  }
+  await db.refreshComponentStatus(run.component_id);
+}
+
+// A prior-art pass that can't finish must not block the candidate forever: after the attempt cap it is
+// treated as novel and sent to reproduction, which is the safe default (a redundant build, never a drop).
+async function failOpenPriorArt(findingId: string, componentId: string): Promise<void> {
+  await db.setFindingPriorArt({ findingId, priorArt: "novel", reference: null });
+  await db.refreshComponentStatus(componentId);
+}
+
 function sandboxShape(run: db.AuditRunRow): SandboxShape {
   if (run.stage === "discovery") return sandbox.DISCOVERY_SANDBOX;
   if (run.stage === "verification") return sandbox.VERIFICATION_SANDBOX;
+  if (run.stage === "prior_art") return sandbox.PRIOR_ART_SANDBOX;
   return sandbox.EXPLOIT_SANDBOX;
 }
 
@@ -518,6 +593,10 @@ async function completeRun(run: db.AuditRunRow, poll: sandbox.SandboxPollResult)
     } else if (run.stage === "verification") {
       const outcome = readPiRun(poll.resultJson, verificationOutputSchema);
       if (outcome.ok) await processFinishedVerification(run, outcome.output, outcome.usage);
+      else failure = { ...outcome, error: `${outcome.error}\n${poll.logTail}` };
+    } else if (run.stage === "prior_art") {
+      const outcome = readPiRun(poll.resultJson, priorArtOutputSchema);
+      if (outcome.ok) await processFinishedPriorArt(run, outcome.output, outcome.usage);
       else failure = { ...outcome, error: `${outcome.error}\n${poll.logTail}` };
     } else {
       const outcome = readPiRun(poll.resultJson, exploitOutputSchema);
@@ -627,6 +706,28 @@ async function failRun(run: db.AuditRunRow, error: string, usage: PiUsage): Prom
       text: `[${run.id}] ${label} discovery on ${run.component_id} failed; it is retried until ${MAX_RUN_ATTEMPTS} attempts fail.`,
     });
     await settleScan(run.component_id);
+    return;
+  }
+
+  if (run.stage === "prior_art") {
+    if (!run.finding_id) return;
+    const finding = await db.getFindingById(run.finding_id);
+    if (!finding) throw new Error(`Prior-art run ${run.id} references missing finding ${run.finding_id}`);
+    if (finding.status !== "confirmed_report" || finding.prior_art !== "pending") {
+      await db.refreshComponentStatus(run.component_id);
+      return;
+    }
+    const failures = await db.countFailedPriorArtRuns(run.finding_id);
+    const exhausted = failures >= MAX_RUN_ATTEMPTS;
+    if (exhausted) await failOpenPriorArt(finding.id, run.component_id);
+    await postFactoryMessage({
+      channel: "verification",
+      actor: "orchestrator",
+      kind: "run_failed",
+      text: exhausted
+        ? `[${run.id}] Prior-art research (${label}) on ${run.component_id} failed ${failures} times; candidate treated as novel and sent to reproduction.`
+        : `[${run.id}] Prior-art research (${label}) on ${run.component_id} failed (attempt ${failures}/${MAX_RUN_ATTEMPTS}); it will be retried.`,
+    });
     return;
   }
 
@@ -754,7 +855,14 @@ async function launchDiscovery(component: db.ComponentRow, model: ModelId): Prom
   });
 
   try {
-    const sandboxId = await sandbox.startDiscoverySandbox({ runId, component: definition, commitSha, model });
+    const knownFindings = await db.listComponentKnownFindings(component.id);
+    const sandboxId = await sandbox.startDiscoverySandbox({
+      runId,
+      component: definition,
+      commitSha,
+      model,
+      knownFindings,
+    });
     await db.attachSandbox(runId, sandboxId);
     await postFactoryMessage({
       channel: "scan-runs",
@@ -838,6 +946,103 @@ async function launchVerification(finding: db.FindingRow, slot: 1 | 2 | 3 | 4): 
     throw error;
   }
   return runId;
+}
+
+type PriorArtLaunch =
+  | { readonly status: "launched"; readonly runId: string }
+  | { readonly status: "duplicate" }
+  | { readonly status: "failed" };
+
+// A failed launch never rethrows: one broken prior-art run can't starve discovery by aborting the tick.
+async function launchPriorArt(finding: db.FindingRow, model: ModelId): Promise<PriorArtLaunch> {
+  const env = getEnv();
+  const label = modelLabel(model);
+  const runId = `pra_${randomUUID().slice(0, 12)}`;
+  const startedAtMs = Date.now();
+  let runCreated = false;
+  let sandboxId: string | undefined;
+  try {
+    await db.createRun({
+      id: runId,
+      componentId: finding.component_id,
+      findingId: finding.id,
+      stage: "prior_art",
+      engine: "pi",
+      model,
+      thinkingLevel: env.AI_THINKING_LEVEL,
+      commitSha: finding.commit_sha,
+      summary: `Prior-art research (${label}) launched for ${finding.component_id}.`,
+      sandboxCostCeilingUsd: sandboxCostCeilingUsd({
+        vcpus: sandbox.PRIOR_ART_SANDBOX.vcpus,
+        durationMs: sandbox.PRIOR_ART_SANDBOX.timeoutMs,
+      }),
+    });
+    runCreated = true;
+    const verifiedCallChain = await db.getVerifiedCallChain(finding.id);
+    sandboxId = await sandbox.startPriorArtSandbox({
+      runId,
+      finding: {
+        id: finding.id,
+        componentId: finding.component_id,
+        title: finding.title,
+        severity: finding.severity,
+        filePath: finding.file_path,
+        symbolName: finding.symbol_name,
+        summary: finding.summary,
+        callChain: finding.call_chain,
+        verifiedCallChain,
+        commitSha: finding.commit_sha,
+      },
+      model,
+    });
+    await db.attachSandbox(runId, sandboxId);
+    await postFactoryMessage({
+      channel: "verification",
+      actor: "orchestrator",
+      kind: "prior_art_started",
+      text: `[${runId}] Launched ${label} prior-art research in sandbox ${sandboxId} for candidate ${finding.id} on ${finding.component_id}.`,
+    });
+    return { status: "launched", runId };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    // A unique-index conflict means an overlapping tick already owns this candidate's research.
+    const duplicate = message.includes("idx_audit_runs_active_prior_art");
+    if (sandboxId) await sandbox.stopSandbox(sandboxId);
+    if (runCreated) {
+      await db.settleSandboxCost(
+        runId,
+        sandboxId
+          ? sandboxCostCeilingUsd({
+              vcpus: sandbox.PRIOR_ART_SANDBOX.vcpus,
+              durationMs: Date.now() - startedAtMs + 60_000,
+            })
+          : 0,
+      );
+      await db.finishRun({
+        runId,
+        status: "failed",
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedInputTokens: 0,
+        costUsd: 0,
+        summary: `Prior-art research (${label}) failed to launch.`,
+        error: message,
+      });
+    }
+    if (duplicate) return { status: "duplicate" };
+    console.error(`[pipeline] prior-art launch failed for ${finding.id}:`, error);
+    // A counted launch failure past the cap would otherwise spin; fall open to novel so it proceeds.
+    if ((await db.countFailedPriorArtRuns(finding.id)) >= MAX_RUN_ATTEMPTS) {
+      await failOpenPriorArt(finding.id, finding.component_id);
+    }
+    await postFactoryMessage({
+      channel: "verification",
+      actor: "orchestrator",
+      kind: "run_failed",
+      text: `[${runId}] Prior-art research (${label}) on ${finding.component_id} failed to launch: ${message.slice(0, 400)}`,
+    });
+    return { status: "failed" };
+  }
 }
 
 type ExploitLaunch =
@@ -1046,6 +1251,20 @@ export async function tick(): Promise<{
         started.push(await launchVerification(nextVerify.finding, nextVerify.slot));
         recordModelLaunch(verifierModel(nextVerify.slot));
         continue;
+      }
+      // A confirmed candidate is researched against public prior art before the expensive Stage 3 build.
+      const priorArtModel = env.AI_MODELS[0]!;
+      if (underCap(priorArtModel)) {
+        const nextPriorArt = await db.nextPendingPriorArtFinding();
+        if (nextPriorArt) {
+          const launch = await launchPriorArt(nextPriorArt, priorArtModel);
+          if (launch.status === "failed") break;
+          if (launch.status === "launched") {
+            started.push(launch.runId);
+            recordModelLaunch(priorArtModel);
+          }
+          continue;
+        }
       }
       const allowedExploitSlots = new Set(
         ([1, 2, 3, 4] as const).filter((slot) => underCap(exploitModel(slot))),

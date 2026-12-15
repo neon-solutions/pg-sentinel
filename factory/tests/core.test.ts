@@ -8,6 +8,7 @@ import {
   summarizeExploitSlots,
 } from "../src/budget.ts";
 import { PG_COMPONENTS, buildComponentInfoMarkdown, getComponentById } from "../src/components.ts";
+import { buildKnownFindingsSection, buildPriorArtPrompt } from "../src/prompts.ts";
 
 describe("budget & TPM gating", () => {
   const base = {
@@ -159,5 +160,45 @@ describe("PostgreSQL trust-boundary partition", () => {
     const info = buildComponentInfoMarkdown(PG_COMPONENTS[0]!, "deadbeef");
     expect(info).toContain("deadbeef");
     expect(info).toContain("src/backend/libpq");
+  });
+});
+
+describe("dedup prompts", () => {
+  it("lists already-catalogued findings so a scan skips them, and says so when none exist", () => {
+    expect(buildKnownFindingsSection([])).toContain("none yet");
+
+    const section = buildKnownFindingsSection([
+      { severity: "high", status: "confirmed_report", title: "OOB read in foo()", file_path: "src/backend/x.c", symbol_name: "foo" },
+      { severity: "medium", status: "logged_medium", title: "leak in bar", file_path: "src/backend/y.c", symbol_name: null },
+    ]);
+    expect(section).toContain("do NOT re-report");
+    expect(section).toContain("(2)");
+    expect(section).toContain("OOB read in foo() — src/backend/x.c (foo)");
+    expect(section).toContain("leak in bar — src/backend/y.c");
+    expect(section).not.toContain("(null)");
+  });
+
+  it("builds a prior-art research prompt that names the candidate and the CVE sources, forcing a json verdict", () => {
+    const prompt = buildPriorArtPrompt({
+      id: "f1",
+      componentId: "pg-dump",
+      title: "stats restore privilege escalation",
+      severity: "high",
+      filePath: "src/bin/pg_dump/pg_dump.c",
+      symbolName: "dumpRelationStats",
+      summary: "attacker-controlled stats run as the restoring superuser",
+      callChain: "restore -> dumpRelationStats",
+      commitSha: "cafebabe",
+      verifiedCallChain: "entry -> dumpRelationStats at pg_dump.c:1",
+    });
+    expect(prompt).toContain("cafebabe");
+    expect(prompt).toContain("dumpRelationStats");
+    expect(prompt).toContain("git log");
+    expect(prompt).toContain("postgresql.org/support/security");
+    expect(prompt).toContain("do NOT write exploit scripts");
+    expect(prompt).toContain('"status": "known" | "novel"');
+    expect(prompt).toContain("When unsure, choose \"novel\"");
+    // The candidate's specifics must never be sent to an external keyword-search endpoint.
+    expect(prompt).not.toContain("nvd.nist.gov");
   });
 });

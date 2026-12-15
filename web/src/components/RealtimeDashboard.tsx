@@ -215,6 +215,7 @@ function Stats({
   const exploited = findingCounts?.exploited ?? 0;
   const verifying = findingCounts?.verifying ?? 0;
   const medium = findingCounts?.medium ?? 0;
+  const alreadyReported = findingCounts?.already_reported ?? 0;
 
   return (
     <section className="grid grid-cols-2 gap-px border-y border-line bg-line lg:grid-cols-6">
@@ -249,7 +250,7 @@ function Stats({
       <Stat
         label="Confirmed findings"
         value={String(confirmed)}
-        detail={`${verifying} in verification · ${medium} medium`}
+        detail={`${verifying} in verification · ${medium} medium${alreadyReported > 0 ? ` · ${alreadyReported} already public` : ""}`}
       />
       <Stat
         label="Reproduced in sandbox"

@@ -1,4 +1,5 @@
 import type { PostgresComponent } from "./components.ts";
+import type { KnownFindingDigest } from "./db.ts";
 
 export interface CandidateFindingContext {
   readonly id: string;
@@ -24,6 +25,53 @@ Strict anti-noise rules:
   - medium: non-superuser DoS / assertion crash without memory corruption, limited info leak, or constrained edge-case bug
   - low: hardening opportunities without clear attacker impact
 - Defensive analysis only: do NOT write exploit scripts, weaponized payloads, or crash PoCs. Describe the root cause, call chain, and recommended defensive C patch.`;
+}
+
+// Fed to a discovery scan so it skips what its component already holds. The fingerprint drops exact
+// duplicates on insert; this keeps the agent from burning its turn rediscovering them in the first place.
+export function buildKnownFindingsSection(known: readonly KnownFindingDigest[]): string {
+  if (known.length === 0) {
+    return "Already catalogued in this component: none yet. Every issue you report is new ground.";
+  }
+  const lines = known.map((k) => {
+    const where = k.symbol_name ? `${k.file_path} (${k.symbol_name})` : k.file_path;
+    // A discovery model's title has no length bound, so cap it here to keep one row from bloating the prompt.
+    const title = k.title.replace(/\s+/g, " ").slice(0, 140);
+    return `- [${k.severity}/${k.status}] ${title} — ${where}`;
+  });
+  return `Already catalogued in this component (${known.length}); do NOT re-report these. Spend your turn on vulnerabilities not in this list:
+${lines.join("\n")}`;
+}
+
+// Runs once per confirmed candidate before Stage 3. "known" closes it as a duplicate of a public report or
+// an upstream fix; "novel" sends it to reproduction. Saving a wasted exploit build is the whole point.
+export function buildPriorArtPrompt(
+  finding: CandidateFindingContext & { verifiedCallChain?: string | null },
+): string {
+  return `You are a defensive security researcher checking whether a confirmed PostgreSQL vulnerability candidate has ALREADY been publicly reported or fixed, before anyone spends effort reproducing it. Calling it "known" skips a full exploit build; calling it "novel" sends it to reproduction, so weigh the evidence and only decide "known" when you can point to the specific prior report or fix.
+
+Candidate on \`postgres/postgres\` \`master\` (commit \`${finding.commitSha}\`):
+- Component: ${finding.componentId}
+- Title: ${finding.title}
+- Severity: ${finding.severity}
+- File: ${finding.filePath}${finding.symbolName ? ` (${finding.symbolName})` : ""}
+- Summary: ${finding.summary}
+${finding.callChain ? `- Claimed call chain: ${finding.callChain}\n` : ""}${finding.verifiedCallChain ? `- Quorum-verified call chain: ${finding.verifiedCallChain}\n` : ""}
+This is defensive source analysis: do NOT write exploit scripts, weaponized payloads, or crash PoCs. Compare the candidate against prior art and report, nothing more. Use only these two sources, both of which keep the candidate's specifics local and never transmit them to a third party:
+- Git history (the current directory is a blobless clone of the target repo with recent history): \`git log --oneline\`, \`git log --oneline --grep=<term>\`, and \`git log --oneline -- <path>\` find a commit that already fixes this issue or cites a CVE. A fix already on \`master\` means the candidate's code is stale or the issue is handled; a CVE reference names the public report.
+- The official PostgreSQL CVE list: \`curl -s https://www.postgresql.org/support/security/\` returns the full published list (every CVE with its affected component, description, and fixed-in versions) in one candidate-agnostic request. Fetch it whole and match it against this candidate locally; do not send the candidate's function name, file, or summary to any external service.
+
+Decide:
+- "known" ONLY with a concrete reference (a CVE id from the PostgreSQL list or an upstream commit hash from the git history) describing THIS issue (same mechanism in the same code), whether already fixed or publicly pending. Put it in "reference".
+- "novel" when a diligent search of the git history and the PostgreSQL CVE list finds no public report or fix for this specific issue. Leave "reference" null.
+- When unsure, choose "novel": a wrongly-closed candidate is worse than a redundant reproduction.
+
+Output ONLY a single JSON object (no markdown fences, no trailing commentary):
+{
+  "status": "known" | "novel",
+  "reference": "CVE-2026-XXXXX, an upstream commit sha, or a URL; null when novel",
+  "reasoning": "What you searched and found: cite the exact CVE/commit, or state the searches that came up empty."
+}`;
 }
 
 export function buildExploitPrompt(
