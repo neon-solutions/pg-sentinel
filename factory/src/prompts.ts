@@ -35,7 +35,9 @@ export function buildKnownFindingsSection(known: readonly KnownFindingDigest[]):
   }
   const lines = known.map((k) => {
     const where = k.symbol_name ? `${k.file_path} (${k.symbol_name})` : k.file_path;
-    return `- [${k.severity}/${k.status}] ${k.title} — ${where}`;
+    // A discovery model's title has no length bound, so cap it here to keep one row from bloating the prompt.
+    const title = k.title.replace(/\s+/g, " ").slice(0, 140);
+    return `- [${k.severity}/${k.status}] ${title} — ${where}`;
   });
   return `Already catalogued in this component (${known.length}); do NOT re-report these. Spend your turn on vulnerabilities not in this list:
 ${lines.join("\n")}`;
@@ -55,14 +57,13 @@ Candidate on \`postgres/postgres\` \`master\` (commit \`${finding.commitSha}\`):
 - File: ${finding.filePath}${finding.symbolName ? ` (${finding.symbolName})` : ""}
 - Summary: ${finding.summary}
 ${finding.callChain ? `- Claimed call chain: ${finding.callChain}\n` : ""}${finding.verifiedCallChain ? `- Quorum-verified call chain: ${finding.verifiedCallChain}\n` : ""}
-Resources (the current directory is a blobless clone of the target repo with recent history):
-- Git history: \`git log --oneline\`, \`git log --oneline --grep=<term>\`, and \`git log --oneline -- <path>\` find a commit that already fixes this issue or cites a CVE. A fix already on \`master\` means the candidate's code is stale or the issue is handled; a CVE reference names the public report.
-- PostgreSQL CVE list: \`curl -s https://www.postgresql.org/support/security/\` lists every published CVE with its affected component and fixed-in versions.
-- NVD keyword search: \`curl -s 'https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch=postgresql+<term>'\` returns matching CVEs as JSON. Search by the function name, the file, and the vulnerability class.
+This is defensive source analysis: do NOT write exploit scripts, weaponized payloads, or crash PoCs. Compare the candidate against prior art and report, nothing more. Use only these two sources, both of which keep the candidate's specifics local and never transmit them to a third party:
+- Git history (the current directory is a blobless clone of the target repo with recent history): \`git log --oneline\`, \`git log --oneline --grep=<term>\`, and \`git log --oneline -- <path>\` find a commit that already fixes this issue or cites a CVE. A fix already on \`master\` means the candidate's code is stale or the issue is handled; a CVE reference names the public report.
+- The official PostgreSQL CVE list: \`curl -s https://www.postgresql.org/support/security/\` returns the full published list (every CVE with its affected component, description, and fixed-in versions) in one candidate-agnostic request. Fetch it whole and match it against this candidate locally; do not send the candidate's function name, file, or summary to any external service.
 
 Decide:
-- "known" ONLY with a concrete reference (a CVE id, an upstream commit hash, or a security-page URL) describing THIS issue (same mechanism in the same code), whether already fixed or publicly pending. Put it in "reference".
-- "novel" when a diligent search finds no public report or fix for this specific issue. Leave "reference" null.
+- "known" ONLY with a concrete reference (a CVE id from the PostgreSQL list or an upstream commit hash from the git history) describing THIS issue (same mechanism in the same code), whether already fixed or publicly pending. Put it in "reference".
+- "novel" when a diligent search of the git history and the PostgreSQL CVE list finds no public report or fix for this specific issue. Leave "reference" null.
 - When unsure, choose "novel": a wrongly-closed candidate is worse than a redundant reproduction.
 
 Output ONLY a single JSON object (no markdown fences, no trailing commentary):

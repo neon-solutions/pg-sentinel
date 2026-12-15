@@ -121,14 +121,9 @@ const SANDBOX_ALLOWED_HOSTS = ["github.com", "objects.githubusercontent.com", "r
 // Ubuntu archive hosts serve apt over plain HTTP; the sandbox firewall only proxies HTTPS, so the
 // exploit script rewrites the sources to https:// before installing the build toolchain.
 const APT_ALLOWED_HOSTS = ["archive.ubuntu.com", "security.ubuntu.com"];
-// Public CVE and advisory sources the prior-art pass queries to recognise an already-reported issue.
-const PRIOR_ART_ALLOWED_HOSTS = [
-  "services.nvd.nist.gov",
-  "nvd.nist.gov",
-  "www.postgresql.org",
-  "www.cve.org",
-  "cveawg.mitre.org",
-];
+// The prior-art pass reads the official PostgreSQL CVE list as one whole, candidate-agnostic fetch; it
+// deliberately has no keyword-search endpoint, so no candidate specifics leave the sandbox before disclosure.
+const PRIOR_ART_ALLOWED_HOSTS = ["www.postgresql.org"];
 
 // Stage 3 needs a live server, not just the source: install the toolchain, build PostgreSQL with
 // assertions, start a socket-only instance, then hand the agent whatever time is left.

@@ -193,9 +193,12 @@ describe("dedup prompts", () => {
     });
     expect(prompt).toContain("cafebabe");
     expect(prompt).toContain("dumpRelationStats");
-    expect(prompt).toContain("services.nvd.nist.gov");
+    expect(prompt).toContain("git log");
     expect(prompt).toContain("postgresql.org/support/security");
+    expect(prompt).toContain("do NOT write exploit scripts");
     expect(prompt).toContain('"status": "known" | "novel"');
     expect(prompt).toContain("When unsure, choose \"novel\"");
+    // The candidate's specifics must never be sent to an external keyword-search endpoint.
+    expect(prompt).not.toContain("nvd.nist.gov");
   });
 });

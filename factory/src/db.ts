@@ -87,6 +87,10 @@ UPDATE audit_runs SET completing_at = now() WHERE status = 'completing' AND comp
 
 CREATE INDEX IF NOT EXISTS idx_audit_runs_status ON audit_runs (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_runs_component ON audit_runs (component_id, created_at DESC);
+-- Serves the per-candidate NOT EXISTS / failed-attempt counts the verification, prior-art, and exploit
+-- schedulers run every tick, which otherwise scan the whole append-only audit_runs table.
+CREATE INDEX IF NOT EXISTS idx_audit_runs_finding_stage_status ON audit_runs (finding_id, stage, status)
+  WHERE finding_id IS NOT NULL;
 
 -- Private findings table: NEVER queried by the public dashboard or Realtime.
 CREATE TABLE IF NOT EXISTS findings (
@@ -109,6 +113,9 @@ CREATE TABLE IF NOT EXISTS findings (
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- Serves listComponentKnownFindings (newest catalogued findings per component) as findings grows.
+CREATE INDEX IF NOT EXISTS idx_findings_component_created ON findings (component_id, created_at DESC);
 
 -- Public disclosure-safe projection: holds ONLY counts/status metadata (zero paths, titles, or descriptions).
 CREATE TABLE IF NOT EXISTS public_findings_ledger (
