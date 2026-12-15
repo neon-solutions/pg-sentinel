@@ -36,7 +36,7 @@ function buildServer(): McpServer {
     "list_findings",
     {
       description:
-        "PRIVATE: List every candidate with its severity, status (verifying, theoretically confirmed, exploiting, confirmed exploitable, already reported, rejected, triage), quorum counts, and per-slot exploit outcomes. A confirmed candidate is researched against public CVEs and the fix history before reproduction; prior_art records that verdict (pending, novel, known) and prior_art_ref the matching CVE or commit for a known one. A candidate shown novel whose prior_art research runs in list_runs all failed was failed open after the attempt cap rather than cleared by a completed search.",
+        "PRIVATE: List every candidate with its severity, status (verifying, theoretically confirmed, exploiting, confirmed exploitable, already reported, rejected, triage), quorum counts, and per-slot exploit outcomes. A confirmed candidate is researched against public CVEs and the fix history before reproduction; prior_art records that verdict (pending, novel, known). prior_art_ref holds the matching CVE or fix commit for a known one, or, for a novel one, adjacent prior art (CVE ids, fix commits, or file:line comments in the same component or with the same consequence by a different mechanism; comma-separated, up to 5). prior_art_ref is null both for a novel candidate whose research found nothing adjacent and for one failed open after the attempt cap; only the latter has all its prior_art runs in list_runs failed.",
       inputSchema: z.object({
         limit: z.number().int().min(1).max(100).default(25),
       }),
@@ -86,7 +86,7 @@ function buildServer(): McpServer {
     "list_reports",
     {
       description:
-        "PRIVATE: List high/critical security reports that passed the 4-agent verification quorum. review_status is ready_for_review, or already_reported when prior-art research matched a public CVE or upstream fix (prior_art and prior_art_ref hold the verdict and the matching reference). Each carries its exploit_status (pending, attempting, confirmed, not_reproduced) and, once reproduced, the exploit evidence.",
+        "PRIVATE: List high/critical security reports that passed the 4-agent verification quorum. review_status is ready_for_review, or already_reported when prior-art research matched a public CVE or upstream fix. prior_art holds the verdict; prior_art_ref holds the matching CVE or fix commit when already_reported, or adjacent prior art (comma-separated) when novel. Each carries its exploit_status (pending, attempting, confirmed, not_reproduced) and, once reproduced, the exploit evidence.",
       inputSchema: z.object({
         limit: z.number().int().min(1).max(100).default(25),
       }),
@@ -98,7 +98,7 @@ function buildServer(): McpServer {
     "get_report",
     {
       description:
-        "PRIVATE: Read the full markdown report for a security report. Most await human review and responsible disclosure; one with review_status already_reported was closed because prior-art research matched a public CVE or upstream fix (see prior_art_ref).",
+        "PRIVATE: Read the full markdown report for a security report. Most await human review and responsible disclosure; one with review_status already_reported was closed because prior-art research matched a public CVE or upstream fix (see prior_art_ref). For a report awaiting review, prior_art_ref may list adjacent prior art (comma-separated) that the disclosure should distinguish this finding from.",
       inputSchema: z.object({ id: z.string().min(1) }),
     },
     async ({ id }) => {
